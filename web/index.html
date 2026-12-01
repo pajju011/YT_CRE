@@ -1121,6 +1121,16 @@
           </select>
         </div>
 
+        <!-- Duration -->
+        <div class="option-group">
+          <label class="option-label">Target Duration</label>
+          <select class="select-input" id="optDuration">
+            <option value="5">5 Seconds (Single Clip)</option>
+            <option value="10" selected>10 Seconds (2-Part Realistic)</option>
+            <option value="15">15 Seconds (Extended)</option>
+          </select>
+        </div>
+
         <!-- Pacing -->
         <div class="option-group">
           <label class="option-label">Pacing</label>
@@ -1416,6 +1426,10 @@
       const groups = VOICE_CATALOG[lang] || VOICE_CATALOG.en;
       
       select.innerHTML = '';
+      const noVoice = document.createElement('option');
+      noVoice.value = 'none';
+      noVoice.textContent = '🔇 No Voiceover (Ambient / Music Only)';
+      select.appendChild(noVoice);
       groups.forEach(g => {
         const optgroup = document.createElement('optgroup');
         optgroup.label = g.group;
@@ -1929,6 +1943,7 @@
             category,
             voice,
             speed,
+            duration: parseFloat(document.getElementById('optDuration')?.value || '10'),
             sfx,
             captions,
             music,
@@ -1948,6 +1963,13 @@
         });
 
         const data = await res.json();
+        if (!data.ok || !data.videoUrl) {
+          alert('Video generation error: ' + (data.error || 'No video was produced. Check Kaggle Cell 3 output.'));
+          document.getElementById('btnGenerate').disabled = false;
+          document.getElementById('progressCard').classList.remove('active');
+          clearInterval(timerInterval);
+          return;
+        }
         setStep(5);
         setTimeout(() => {
           showResult(data);

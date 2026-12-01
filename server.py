@@ -673,6 +673,19 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         captions = bool(body.get("captions", False))  # Default False: don't create captions for all videos
         imported_video_path = body.get("videoPath")
 
+        from tools.gen_hunyuan import parse_duration_from_prompt
+        req_dur = body.get("duration")
+        if req_dur and float(req_dur) > 0:
+            # Prefer explicit duration in prompt if specified (e.g. "10-second"), else use UI selector
+            prompt_dur = parse_duration_from_prompt(prompt, 0.0)
+            target_duration = prompt_dur if re.search(r'\b\d+\s*[- ]?\s*seconds?\b', prompt, re.IGNORECASE) else float(req_dur)
+        else:
+            target_duration = parse_duration_from_prompt(prompt, 10.0)
+
+        # Avoid reading pure camera/negative specification prompts aloud as robotic speech
+        is_visual_spec = any(tag in prompt.lower() for tag in ["no cgi", "24fps", "4k resolution", "no animation", "no distorted", "shallow depth of field", "duration exactly", "shot on a"])
+        skip_voice = (voice == "none") or (is_visual_spec and category in ["cloud_gpu", "hunyuan", "wan", "kling", "freevideo", "longcat"])
+
         custom_title = (prompt[:48].strip() + "...") if len(prompt) > 48 else prompt
         custom_vo = [
             {"beat": "scene", "text": prompt, "start": 0.2, "end": 5.0}
@@ -724,12 +737,16 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         with open(beats_file, "w", encoding="utf-8") as f:
             json.dump(bdata, f, indent=2, ensure_ascii=False)
 
-        # 1. Synthesize voice with Kokoro or Edge-TTS (Multi-language)
+        # 1. Synthesize voice with Kokoro or Edge-TTS (unless ambient/visual-only mode)
         voice_out_wav = pdir / "output" / "kokoro" / "voice.wav"
         voice_out_wav.parent.mkdir(parents=True, exist_ok=True)
         is_edge = "-" in voice
 
-        if is_edge:
+        if skip_voice:
+            print("[Unified Engine] Visual-only / Ambient mode (skipping spoken prompt reading).")
+            if voice_out_wav.exists():
+                voice_out_wav.unlink()
+        elif is_edge:
             full_text = prompt if (category == "avatar" or is_edge) and prompt else (" ".join(item.get("text", "") for item in custom_vo) if custom_vo else prompt)
             timings_json = pdir / "output" / "kokoro" / "timings.json"
             cmd_voice = [
@@ -824,8 +841,8 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             try:
                 from tools.gen_hunyuan import generate_via_colab_tunnel
                 out_colab = out_dir / f"cloud_gpu_{int(time.time())}.mp4"
-                print(f"[Unified Engine] Dispatching to Kaggle / Cloud GPU: {colab_endpoint}...")
-                ok_colab = generate_via_colab_tunnel(prompt, out_colab, colab_endpoint)
+                print(f"[Unified Engine] Dispatching to Kaggle / Cloud GPU: {colab_endpoint} (Duration: {target_duration}s)...")
+                ok_colab = generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
                 if ok_colab and out_colab.exists():
                     raw_video = out_colab
             except Exception as e:
@@ -882,9 +899,9 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         if not raw_video and colab_endpoint:
             try:
                 from tools.gen_hunyuan import generate_via_colab_tunnel
-                out_colab = out_dir / "colab_raw.mp4"
-                print(f"[Unified Engine] Dispatching to Colab Cloud GPU: {colab_endpoint}...")
-                ok_colab = generate_via_colab_tunnel(prompt, out_colab, colab_endpoint)
+                out_colab = out_dir / f"colab_raw_{int(time.time())}.mp4"
+                print(f"[Unified Engine] Dispatching to Colab Cloud GPU: {colab_endpoint} (Duration: {target_duration}s)...")
+                ok_colab = generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
                 if ok_colab and out_colab.exists():
                     raw_video = out_colab
             except Exception as e:
@@ -899,37 +916,27 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             if res_cf.get("ok") and out_comfy.exists():
                 raw_video = out_comfy
 
-        # Universal Auto-Video Generator (Zero VRAM, 100% Free):
-        # If no raw video was created yet, automatically generate it via Cinema Studio Engine!
+        # Never fall back to fake 2D image-zoom / Pollinations templates!
         if not raw_video:
-            try:
-                from tools.cinema_studio import generate_cinema_short
-                c_move = body.get("cameraMove", "dolly_in")
-                c_genre = "3d_cartoon" if any(w in prompt.lower() for w in ["girl", "kid", "cartoon", "3d", "dance", "dancing", "toy", "cute"]) else "cinematic"
-                res_cin = generate_cinema_short(
-                    prompt, out_dir,
-                    camera_move=c_move,
-                    genre=c_genre
-                )
-                if res_cin.get("ok"):
-                    raw_c_path = Path(res_cin["raw_video"])
-                    if raw_c_path.exists():
-                        raw_video = raw_c_path
-            except Exception as e:
-                print(f"[Universal Auto-Video Fallback] {e}")
+            return self.send_json({
+                "ok": False,
+                "error": "Video generation did not complete on Kaggle / Cloud GPU. Please verify Cell 3 is running on Kaggle and check the Kaggle output log."
+            }, status=500)
 
-        # 5. Universal Video Compositor Pass (Composite Raw Video + Voice + Ducked Music + SFX + Captions)
+        # 5. Universal Video Compositor Pass (Composite Raw Video + Voice/Ambient + Ducked Music + SFX + Captions)
         voice_wav = pdir / "output" / "kokoro" / "voice.wav"
-        if raw_video and raw_video.exists() and voice_wav.exists():
+        if raw_video and raw_video.exists():
+            audio_arg = str(voice_wav) if (not skip_voice and voice_wav.exists()) else "none"
             cmd_comp = [
                 py_exe, str(ROOT / "tools" / "video_compositor.py"),
                 "--video", str(raw_video),
-                "--audio", str(voice_wav),
+                "--audio", audio_arg,
                 "--beats", str(beats_file),
                 "--out", str(final_short_path),
-                "--music", str(music)
+                "--music", str(music),
+                "--duration", str(target_duration)
             ]
-            if sfx:
+            if sfx and not skip_voice:
                 cmd_comp.append("--sfx")
             else:
                 cmd_comp.append("--no-sfx")
@@ -944,17 +951,14 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 print(f"[Compositor fallback] returncode={res_c.returncode}\n{res_c.stderr}")
 
-        # 6. Video resolution from rendered outputs (prefer freshly generated raw_video over old files)
+        # 6. Video resolution from freshly generated raw_video only (never serve old stale template clips)
         if not video_url and raw_video and raw_video.exists():
             video_url = "/" + str(raw_video.relative_to(ROOT)).replace("\\", "/")
         if not video_url:
-            mp4s = sorted(out_dir.glob("final_short*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True) or list(out_dir.glob("*-final.mp4")) or list(out_dir.glob("*-sfx.mp4")) or list(out_dir.glob("*.mp4"))
-            if mp4s:
-                video_url = "/" + str(mp4s[0].relative_to(ROOT)).replace("\\", "/")
-            else:
-                rem_candidates = list((ROOT / "remotion" / "out").glob(f"*{proj_id.replace('-', '')}*.mp4"))
-                if rem_candidates:
-                    video_url = "/" + str(rem_candidates[0].relative_to(ROOT)).replace("\\", "/")
+            return self.send_json({
+                "ok": False,
+                "error": "Video compositing failed to produce an output file."
+            }, status=500)
 
         if video_url:
             balance_note = ""

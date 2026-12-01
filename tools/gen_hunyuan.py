@@ -39,39 +39,76 @@ def load_env():
                     env[k.strip()] = v.strip().strip('"').strip("'")
     return {**env, **os.environ}
 
-def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16"):
-    """Sends prompt to a running Google Colab / Kaggle / Cloud GPU tunnel instance."""
+def parse_duration_from_prompt(prompt, default_dur=10.0):
+    import re
+    m = re.search(r'\b(\d+)\s*[- ]?\s*seconds?\b', prompt, re.IGNORECASE)
+    if m:
+        val = float(m.group(1))
+        return max(3.0, min(20.0, val))
+    m2 = re.search(r'\b(\d+)s\b', prompt, re.IGNORECASE)
+    if m2:
+        val = float(m2.group(1))
+        return max(3.0, min(20.0, val))
+    return float(default_dur)
+
+def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16", duration=None):
+    """Sends prompt to a running Google Colab / Kaggle / Cloud GPU tunnel instance (with async job polling)."""
     print(f"Connecting to Cloud GPU endpoint at: {endpoint_url}...")
     endpoint_url = endpoint_url.rstrip("/")
     api_url = f"{endpoint_url}/api/generate" if not endpoint_url.endswith("/api/generate") else endpoint_url
-    
+    base_url = endpoint_url[:-len("/api/generate")] if endpoint_url.endswith("/api/generate") else endpoint_url
+
+    target_dur = float(duration) if duration else parse_duration_from_prompt(prompt, 10.0)
     payload = {
-        "model": "hunyuan-video",
+        "model": "wan2.1",
         "prompt": prompt,
         "aspect_ratio": aspect_ratio,
-        "steps": 25
+        "duration": target_dur,
+        "steps": 30
     }
-    
+
     req = urllib.request.Request(
         api_url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "User-Agent": "VideoAI/1.0"}
     )
-    
+
     try:
         with urllib.request.urlopen(req, timeout=300) as resp:
             data = json.loads(resp.read().decode())
-            video_url = data.get("video_url") or data.get("url")
-            if video_url:
-                if video_url.startswith("/"):
-                    video_url = f"{endpoint_url}{video_url}"
-                print(f"Downloading video from Cloud GPU tunnel: {video_url}...")
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                dl_req = urllib.request.Request(video_url, headers={"User-Agent": "VideoAI/1.0"})
-                with urllib.request.urlopen(dl_req, timeout=120) as dl_resp, open(out_path, "wb") as f_out:
-                    f_out.write(dl_resp.read())
-                print(f"✓ Video saved to: {out_path}")
-                return True
+
+        # Async Job Polling (avoids Cloudflare 100s timeout!)
+        job_id = data.get("job_id")
+        video_url = data.get("video_url") or data.get("url")
+        if job_id and not video_url:
+            status_url = f"{base_url}/api/status/{job_id}"
+            print(f"Queued Cloud GPU Job {job_id} (Target: {target_dur}s). Polling for completion...")
+            for _ in range(300):  # Up to 15 minutes (300 * 3s)
+                time.sleep(3)
+                try:
+                    s_req = urllib.request.Request(status_url, headers={"User-Agent": "VideoAI/1.0"})
+                    with urllib.request.urlopen(s_req, timeout=20) as s_resp:
+                        s_data = json.loads(s_resp.read().decode())
+                    st = s_data.get("status", "")
+                    if st == "done" and s_data.get("video_url"):
+                        video_url = s_data["video_url"]
+                        break
+                    elif st == "failed":
+                        print(f"[Cloud GPU Job Failed] {s_data.get('error')}")
+                        return False
+                except Exception as poll_err:
+                    print(f"[Poll retry] {poll_err}")
+
+        if video_url:
+            if video_url.startswith("/"):
+                video_url = f"{base_url}{video_url}"
+            print(f"Downloading video from Cloud GPU tunnel: {video_url}...")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            dl_req = urllib.request.Request(video_url, headers={"User-Agent": "VideoAI/1.0"})
+            with urllib.request.urlopen(dl_req, timeout=180) as dl_resp, open(out_path, "wb") as f_out:
+                f_out.write(dl_resp.read())
+            print(f"✓ Video saved to: {out_path}")
+            return True
     except Exception as e:
         print(f"[Cloud GPU Tunnel Error] {e}")
         return False

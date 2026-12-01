@@ -104,22 +104,32 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         f.write(header + "\n".join(events) + "\n")
 
 
-def prepare_master_audio(audio_in, beats_data, work_dir, music_bed="lofi-warm", sfx_enabled=True, sfx_file=None):
+def prepare_master_audio(audio_in, beats_data, work_dir, music_bed="lofi-warm", sfx_enabled=True, sfx_file=None, target_duration=None):
     """
     Masters the audio pass:
     Voice + Auto-SFX + Ducked Music Bed -> single clean 48kHz stereo WAV.
+    If audio_in is None / 'none', generates a clean ambient track of target_duration seconds.
     """
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    audio_path = Path(audio_in).resolve() if audio_in else None
+    audio_str = str(audio_in) if audio_in else ""
+    audio_path = Path(audio_in).resolve() if (audio_in and audio_str.lower() != "none") else None
 
     if not audio_path or not audio_path.exists():
-        return None, 30.0
-
-    voice_dur = get_media_duration(audio_path)
-    total_dur = voice_dur + 0.3
-
-    current_voice_stem = audio_path
+        total_dur = float(target_duration) if target_duration else 10.0
+        silent_stem = work_dir / "temp_silent_stem.wav"
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", f"{total_dur:.3f}", "-c:a", "pcm_s16le", str(silent_stem)
+        ], capture_output=True)
+        if not silent_stem.exists():
+            return None, total_dur
+        current_voice_stem = silent_stem
+    else:
+        voice_dur = get_media_duration(audio_path)
+        total_dur = float(target_duration) if target_duration else (voice_dur + 0.3)
+        current_voice_stem = audio_path
 
     # Step 1: Render and layer SFX bus if enabled
     if sfx_enabled:
@@ -171,7 +181,7 @@ def prepare_master_audio(audio_in, beats_data, work_dir, music_bed="lofi-warm", 
     return current_voice_stem, total_dur
 
 
-def composite_short(video_in, audio_in, beats_data, out_path, music_bed="lofi-warm", sfx_enabled=True, sfx_in=None, captions_enabled=False):
+def composite_short(video_in, audio_in, beats_data, out_path, music_bed="lofi-warm", sfx_enabled=True, sfx_in=None, captions_enabled=False, target_duration=None):
     """
     Composites video + voice + ducked music + SFX into a 1080x1920 Short.
     Captions are only burned when captions_enabled is explicitly True.
@@ -181,6 +191,9 @@ def composite_short(video_in, audio_in, beats_data, out_path, music_bed="lofi-wa
     out_path.parent.mkdir(parents=True, exist_ok=True)
     work_dir = out_path.parent
 
+    video_dur = get_media_duration(video_in)
+    eff_target_dur = float(target_duration) if target_duration else None
+
     # 1. Master Audio Pass (Voice + SFX + Ducked Music)
     master_audio, audio_dur = prepare_master_audio(
         audio_in,
@@ -188,10 +201,11 @@ def composite_short(video_in, audio_in, beats_data, out_path, music_bed="lofi-wa
         work_dir,
         music_bed=music_bed,
         sfx_enabled=sfx_enabled,
-        sfx_file=sfx_in
+        sfx_file=sfx_in,
+        target_duration=eff_target_dur
     )
 
-    video_dur = get_media_duration(video_in)
+    out_dur = eff_target_dur if eff_target_dur else audio_dur
 
     # 2. Subtitles pass (optional, disabled by default)
     if captions_enabled and beats_data:
@@ -204,8 +218,8 @@ def composite_short(video_in, audio_in, beats_data, out_path, music_bed="lofi-wa
 
     cmd = ["ffmpeg", "-y", "-hide_banner"]
 
-    # Loop video if shorter than audio
-    if video_dur < audio_dur:
+    # Loop video only if shorter than target output duration
+    if video_dur < (out_dur - 0.15):
         cmd.extend(["-stream_loop", "-1"])
 
     cmd.extend(["-i", str(video_in)])
@@ -228,8 +242,7 @@ def composite_short(video_in, audio_in, beats_data, out_path, music_bed="lofi-wa
         "-crf", "20",
         "-c:a", "aac",
         "-b:a", "192k",
-        "-t", str(audio_dur + 0.3),
-        "-shortest",
+        "-t", f"{out_dur:.3f}",
         str(out_path)
     ])
 
@@ -255,6 +268,7 @@ def main():
     parser.add_argument("--sfx-file", help="Optional pre-rendered SFX audio track")
     parser.add_argument("--captions", dest="captions", action="store_true", default=False, help="Burn kinetic captions into the video (disabled by default)")
     parser.add_argument("--no-captions", dest="captions", action="store_false", help="Do not burn captions (default)")
+    parser.add_argument("--duration", type=float, default=None, help="Explicit output duration in seconds")
     args = parser.parse_args()
 
     beats_data = []
@@ -275,7 +289,8 @@ def main():
         music_bed=args.music,
         sfx_enabled=args.sfx,
         sfx_in=args.sfx_file,
-        captions_enabled=args.captions
+        captions_enabled=args.captions,
+        target_duration=args.duration
     )
     if not success:
         sys.exit(1)
