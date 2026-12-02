@@ -51,8 +51,12 @@ def parse_duration_from_prompt(prompt, default_dur=10.0):
         return max(3.0, min(20.0, val))
     return float(default_dur)
 
+LAST_CLOUD_ERROR = ""
+
 def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16", duration=None):
     """Sends prompt to a running Google Colab / Kaggle / Cloud GPU tunnel instance (with async job polling)."""
+    global LAST_CLOUD_ERROR
+    LAST_CLOUD_ERROR = ""
     print(f"Connecting to Cloud GPU endpoint at: {endpoint_url}...")
     endpoint_url = endpoint_url.rstrip("/")
     api_url = f"{endpoint_url}/api/generate" if not endpoint_url.endswith("/api/generate") else endpoint_url
@@ -94,7 +98,9 @@ def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16
                         video_url = s_data["video_url"]
                         break
                     elif st == "failed":
-                        print(f"[Cloud GPU Job Failed] {s_data.get('error')}")
+                        err_msg = s_data.get("error") or "Unknown error inside Kaggle job"
+                        LAST_CLOUD_ERROR = f"Kaggle GPU Error: {err_msg}"
+                        print(f"[Cloud GPU Job Failed] {err_msg}")
                         return False
                 except Exception as poll_err:
                     print(f"[Poll retry] {poll_err}")
@@ -109,7 +115,10 @@ def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16
                 f_out.write(dl_resp.read())
             print(f"✓ Video saved to: {out_path}")
             return True
+        LAST_CLOUD_ERROR = "Cloud GPU did not return a video URL (timed out or returned empty)."
+        return False
     except Exception as e:
+        LAST_CLOUD_ERROR = str(e)
         print(f"[Cloud GPU Tunnel Error] {e}")
         return False
 

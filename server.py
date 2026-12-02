@@ -837,16 +837,23 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         # Check Kaggle / Colab Cloud GPU explicitly when selected
         env = load_env_dict()
         colab_endpoint = env.get("COLAB_VIDEO_ENDPOINT")
-        if not raw_video and category == "cloud_gpu" and colab_endpoint:
-            try:
-                from tools.gen_hunyuan import generate_via_colab_tunnel
-                out_colab = out_dir / f"cloud_gpu_{int(time.time())}.mp4"
-                print(f"[Unified Engine] Dispatching to Kaggle / Cloud GPU: {colab_endpoint} (Duration: {target_duration}s)...")
-                ok_colab = generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
-                if ok_colab and out_colab.exists():
-                    raw_video = out_colab
-            except Exception as e:
-                print(f"[Unified Engine Cloud GPU fallback] {e}")
+        cloud_err = ""
+        if not raw_video and category == "cloud_gpu":
+            if not colab_endpoint:
+                cloud_err = "No Kaggle / Cloud GPU Tunnel URL configured in Settings."
+            else:
+                try:
+                    import tools.gen_hunyuan as gh
+                    out_colab = out_dir / f"cloud_gpu_{int(time.time())}.mp4"
+                    print(f"[Unified Engine] Dispatching to Kaggle / Cloud GPU: {colab_endpoint} (Duration: {target_duration}s)...")
+                    ok_colab = gh.generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
+                    if ok_colab and out_colab.exists():
+                        raw_video = out_colab
+                    else:
+                        cloud_err = gh.LAST_CLOUD_ERROR or "Cloud GPU tunnel unreachable or job failed."
+                except Exception as e:
+                    cloud_err = str(e)
+                    print(f"[Unified Engine Cloud GPU error] {e}")
 
         # Check Freefield Cinema Studio & 33 Camera Moves
         if not raw_video and category in ["cinema", "cinema-video"]:
@@ -893,21 +900,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             if out_longcat.exists() and res_lc.returncode == 0:
                 raw_video = out_longcat
 
-        # Check Connected Google Colab Cloud GPU Hub (for any general prompt)
-        env = load_env_dict()
-        colab_endpoint = env.get("COLAB_VIDEO_ENDPOINT")
-        if not raw_video and colab_endpoint:
-            try:
-                from tools.gen_hunyuan import generate_via_colab_tunnel
-                out_colab = out_dir / f"colab_raw_{int(time.time())}.mp4"
-                print(f"[Unified Engine] Dispatching to Colab Cloud GPU: {colab_endpoint} (Duration: {target_duration}s)...")
-                ok_colab = generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
-                if ok_colab and out_colab.exists():
-                    raw_video = out_colab
-            except Exception as e:
-                print(f"[Unified Engine Colab fallback] {e}")
-
-        # Check Comfy Router (Wan 2.5 / Kling)
+        # Check Comfy Router (Wan 2.5 / Kling) when explicitly selected
         if not raw_video and category in ["wan", "kling"]:
             out_comfy = out_dir / f"{category}_raw.mp4"
             from tools import comfy_client
@@ -915,12 +908,31 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             res_cf = comfy_client.generate_video(prompt, out_comfy, model=model_name)
             if res_cf.get("ok") and out_comfy.exists():
                 raw_video = out_comfy
+            elif res_cf.get("error"):
+                cloud_err = f"Comfy Router: {res_cf.get('error')}"
+
+        # Check Connected Google Colab Cloud GPU Hub (only for non-cloud_gpu, non-wan/kling fallback)
+        if not raw_video and category not in ["cloud_gpu", "wan", "kling"] and colab_endpoint:
+            try:
+                import tools.gen_hunyuan as gh
+                out_colab = out_dir / f"colab_raw_{int(time.time())}.mp4"
+                print(f"[Unified Engine] Dispatching to Colab Cloud GPU: {colab_endpoint} (Duration: {target_duration}s)...")
+                ok_colab = gh.generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
+                if ok_colab and out_colab.exists():
+                    raw_video = out_colab
+                elif not cloud_err:
+                    cloud_err = gh.LAST_CLOUD_ERROR
+            except Exception as e:
+                print(f"[Unified Engine Colab fallback] {e}")
 
         # Never fall back to fake 2D image-zoom / Pollinations templates!
         if not raw_video:
+            detail = f" ({cloud_err})" if cloud_err else ""
+            if "11001" in detail or "530" in detail or "getaddrinfo" in detail:
+                detail += " -> Your Kaggle tunnel expired/stopped! Re-run Cell 3 in Kaggle and paste the new URL under Settings."
             return self.send_json({
                 "ok": False,
-                "error": "Video generation did not complete on Kaggle / Cloud GPU. Please verify Cell 3 is running on Kaggle and check the Kaggle output log."
+                "error": f"Cloud GPU failed{detail}"
             }, status=500)
 
         # 5. Universal Video Compositor Pass (Composite Raw Video + Voice/Ambient + Ducked Music + SFX + Captions)
