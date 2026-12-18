@@ -1382,3 +1382,8 @@ def run_server():
             freefield_bridge.stop_freefield_server()
         except Exception:
             pass
+
+
+if __name__ == "__main__":
+    run_server()
+
