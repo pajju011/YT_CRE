@@ -1121,13 +1121,40 @@
           </select>
         </div>
 
+        <!-- Compute Mode -->
+        <div class="option-group">
+          <label class="option-label">Compute Mode</label>
+          <select class="select-input" id="optComputeMode">
+            <option value="auto" selected>⚡ Auto (Free Cloud First)</option>
+            <option value="kaggle">🚀 Kaggle GPU (Free 16–30GB)</option>
+            <option value="colab">⚡ Google Colab GPU (Free T4/L4)</option>
+            <option value="local_gpu">💻 Local GPU (RTX 2050 4GB)</option>
+            <option value="paid">💳 Optional Paid API (Manual Only)</option>
+          </select>
+        </div>
+
+        <!-- Cloud Model Selector -->
+        <div class="option-group">
+          <label class="option-label">Target Video Model</label>
+          <select class="select-input" id="optModel">
+            <option value="auto" selected>Auto (Use Connected Server Model)</option>
+            <option value="LTX-Video-0.9.7-distilled">LTX-Video 0.9.7 Distilled (Kaggle)</option>
+            <option value="Wan2.1-T2V-1.3B">Wan 2.1 1.3B T2V (Colab)</option>
+            <option value="wan/wan2.5-t2v-preview">Wan 2.5 T2V (Paid Comfy Router)</option>
+            <option value="kling/kling-3.0-turbo">Kling 3.0 Turbo (Paid Comfy Router)</option>
+            <option value="hunyuan-video">HunyuanVideo 13B (Paid Fal/Replicate)</option>
+            <option value="freevideo">FreeVideo (Paid Fal)</option>
+          </select>
+        </div>
+
         <!-- Duration -->
         <div class="option-group">
           <label class="option-label">Target Duration</label>
           <select class="select-input" id="optDuration">
             <option value="5">5 Seconds (Single Clip)</option>
-            <option value="10" selected>10 Seconds (2-Part Realistic)</option>
-            <option value="15">15 Seconds (Extended)</option>
+            <option value="10" selected>10 Seconds (Multi-Segment)</option>
+            <option value="30">30 Seconds (Multi-Segment)</option>
+            <option value="60">60 Seconds (Extended Multi-Segment)</option>
           </select>
         </div>
 
@@ -1187,10 +1214,19 @@
     <section class="progress-card" id="progressCard">
       <div class="progress-header">
         <div class="progress-title">
-          <div class="spinner"></div>
+          <div class="spinner" id="progressSpinner"></div>
           <span id="progressStatusText">Synthesizing and compositing video...</span>
+          <span id="progressProvider" style="display: none; padding: 2px 8px; border-radius: 999px; background: rgba(99, 102, 241, 0.18); border: 1px solid rgba(99, 102, 241, 0.4); color: #a5b4fc; font-size: 11px; font-weight: 600;"></span>
         </div>
-        <span style="font-size: 12px; color: var(--text-muted);" id="progressTime">0s</span>
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span style="font-size: 12px; color: var(--text-muted);" id="progressPct">Working...</span>
+          <span style="font-size: 12px; color: var(--text-muted);" id="progressTime">0s</span>
+          <button type="button" id="btnCancelGen" onclick="cancelCurrentJob()" style="display: none; padding: 5px 10px; font-size: 11px; font-weight: 600; background: rgba(239, 68, 68, 0.15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 6px; cursor: pointer;">✕ Cancel</button>
+        </div>
+      </div>
+
+      <div id="progressBarWrap" style="display: none; width: 100%; height: 6px; background: rgba(255,255,255,0.08); border-radius: 999px; overflow: hidden;">
+        <div id="progressBarFill" style="width: 0%; height: 100%; background: linear-gradient(90deg, var(--primary), var(--teal)); transition: width 0.3s ease;"></div>
       </div>
 
       <div class="step-list">
@@ -1270,34 +1306,60 @@
 
   <!-- Settings Modal Dialog -->
   <div class="modal-overlay" id="settingsModal">
-    <div class="modal-content">
+    <div class="modal-content" style="max-height: 90vh; overflow-y: auto;">
       <div class="modal-header">
         <h3 class="modal-title">⚙️ AI Cores & Cloud Endpoints</h3>
         <button class="btn-close" onclick="closeSettings()">&times;</button>
       </div>
 
       <p style="font-size: 12px; color: var(--text-muted); line-height: 1.4;">
-        Connect your free <b>Kaggle (30h/week 16GB–30GB GPU)</b> or <b>Google Colab</b> tunnel to generate photorealistic videos with fluid 3D motion!
+        Connect your free <b>Kaggle (30h/week 16GB–30GB GPU)</b> or <b>Google Colab</b> inference server using the URL and Auth Token printed by the notebook.
       </p>
 
-      <div class="config-field">
-        <label class="config-label">Cloud GPU Tunnel URL (Kaggle / Colab - 100% Free):</label>
-        <span class="config-hint">Launch <code>kaggle/Kaggle_VideoAI_Studio.ipynb</code> or Colab and paste the Cloudflare URL below:</span>
+      <!-- Kaggle Provider Card -->
+      <div class="config-field" style="padding: 12px; background: rgba(59, 130, 246, 0.06); border: 1px solid rgba(59, 130, 246, 0.22); border-radius: 10px;">
+        <label class="config-label">🚀 Kaggle GPU Endpoint URL (Free):</label>
+        <span class="config-hint">Run <code>kaggle/Kaggle_VideoAI_Studio.ipynb</code> Steps 1–6 and paste its tunnel URL:</span>
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <input type="text" class="config-input" id="cfgKaggleUrl" placeholder="https://xxxx.trycloudflare.com" style="flex: 1;">
+          <button type="button" class="btn" onclick="testCloudConnection('kaggle')" style="padding: 10px 14px; font-size: 11px; white-space: nowrap; background: #2563eb; color: #fff; border: none; border-radius: 6px; cursor: pointer;">⚡ Test Kaggle</button>
+          <button type="button" class="btn" onclick="clearConfigField('KAGGLE_VIDEO_ENDPOINT', 'cfgKaggleUrl', 'https://xxxx.trycloudflare.com')" style="padding: 10px 10px; font-size: 11px; white-space: nowrap; background: #1f2937; color: #fca5a5; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">Clear</button>
+        </div>
+        <div style="display: flex; gap: 8px; align-items: center; margin-top: 8px;">
+          <input type="password" class="config-input" id="cfgKaggleToken" placeholder="Kaggle Auth Token (optional if notebook printed one)" style="flex: 1;">
+          <button type="button" onclick="clearConfigField('KAGGLE_API_TOKEN', 'cfgKaggleToken', 'Kaggle Auth Token')" style="padding: 8px 10px; font-size: 11px; background: #1f2937; color: #fca5a5; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">Clear</button>
+        </div>
+        <div id="kaggleTestStatus" style="font-size: 11px; margin-top: 6px; display: none; line-height: 1.45;"></div>
+      </div>
+
+      <!-- Google Colab Provider Card -->
+      <div class="config-field" style="padding: 12px; background: rgba(245, 158, 11, 0.06); border: 1px solid rgba(245, 158, 11, 0.22); border-radius: 10px;">
+        <label class="config-label">⚡ Google Colab GPU Endpoint URL (Free):</label>
+        <span class="config-hint">Run <code>colab/VideoAI_Unified_Studio.ipynb</code> Steps 1–6 and paste its tunnel URL:</span>
         <div style="display: flex; gap: 8px; align-items: center;">
           <input type="text" class="config-input" id="cfgColabUrl" placeholder="https://xxxx.trycloudflare.com" style="flex: 1;">
-          <button type="button" class="btn" onclick="testCloudConnection()" style="padding: 10px 14px; font-size: 11px; white-space: nowrap; background: #3b82f6; color: #fff; border: none; border-radius: 6px; cursor: pointer;">⚡ Test</button>
+          <button type="button" class="btn" onclick="testCloudConnection('colab')" style="padding: 10px 14px; font-size: 11px; white-space: nowrap; background: #d97706; color: #fff; border: none; border-radius: 6px; cursor: pointer;">⚡ Test Colab</button>
           <button type="button" class="btn" onclick="clearConfigField('COLAB_VIDEO_ENDPOINT', 'cfgColabUrl', 'https://xxxx.trycloudflare.com')" style="padding: 10px 10px; font-size: 11px; white-space: nowrap; background: #1f2937; color: #fca5a5; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">Clear</button>
         </div>
-        <div id="cloudTestStatus" style="font-size: 11px; margin-top: 4px; display: none;"></div>
-        <div style="margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap;">
-          <a href="https://www.kaggle.com/code" target="_blank" style="display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: rgba(59, 130, 246, 0.12); border: 1px solid rgba(59, 130, 246, 0.3); border-radius: 6px; font-size: 11px; font-weight: 600; color: #60a5fa; text-decoration: none;">
-            🚀 Open Kaggle (30h Free GPU)
-          </a>
-          <a href="https://colab.research.google.com/github/pajju011/YT_CRE/blob/main/colab/VideoAI_Unified_Studio.ipynb" target="_blank" style="display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 6px; font-size: 11px; font-weight: 600; color: #f59e0b; text-decoration: none;">
-            ⚡ Open Google Colab
-          </a>
+        <div style="display: flex; gap: 8px; align-items: center; margin-top: 8px;">
+          <input type="password" class="config-input" id="cfgColabToken" placeholder="Colab Auth Token (from Step 4)" style="flex: 1;">
+          <button type="button" onclick="clearConfigField('COLAB_API_TOKEN', 'cfgColabToken', 'Colab Auth Token')" style="padding: 8px 10px; font-size: 11px; background: #1f2937; color: #fca5a5; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">Clear</button>
         </div>
+        <div id="colabTestStatus" style="font-size: 11px; margin-top: 6px; display: none; line-height: 1.45;"></div>
       </div>
+
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <a href="https://www.kaggle.com/code" target="_blank" style="display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: rgba(59, 130, 246, 0.12); border: 1px solid rgba(59, 130, 246, 0.3); border-radius: 6px; font-size: 11px; font-weight: 600; color: #60a5fa; text-decoration: none;">
+          🚀 Open Kaggle (30h Free GPU)
+        </a>
+        <a href="https://colab.research.google.com/github/pajju011/YT_CRE/blob/main/colab/VideoAI_Unified_Studio.ipynb" target="_blank" style="display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 6px; font-size: 11px; font-weight: 600; color: #f59e0b; text-decoration: none;">
+          ⚡ Open Google Colab
+        </a>
+        <button type="button" onclick="loadCloudCapabilities()" style="padding: 6px 12px; font-size: 11px; font-weight: 600; background: #1f2937; color: #cbd5e1; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">
+          🔄 Check Connected GPUs
+        </button>
+      </div>
+      <div id="cloudCapabilitiesSummary" style="display: none; font-size: 11px; padding: 8px 10px; border-radius: 8px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); color: var(--text-muted); line-height: 1.5;"></div>
 
       <div class="config-field">
         <label class="config-label">Fal.ai API Key (for serverless Hunyuan / MiniMax):</label>
@@ -1934,6 +1996,7 @@
     let currentGeneratedVideoUrl = null;
     let currentGeneratedTitle = 'Generated Short';
     let jobPollInterval = null;
+    let activeJobId = null;
     const pendingClearKeys = new Set();
 
     async function startGeneration() {
@@ -1955,18 +2018,39 @@
       }
 
       const category = document.getElementById('optCategory').value;
+      const computeMode = document.getElementById('optComputeMode')?.value || 'auto';
+      const selectedModel = document.getElementById('optModel')?.value || 'auto';
       const voice = document.getElementById('optVoice').value;
       const speed = parseFloat(document.getElementById('optSpeed').value);
       const sfx = document.getElementById('optSfx').checked;
       const captions = document.getElementById('optCaptions') ? document.getElementById('optCaptions').checked : false;
       const music = document.getElementById('optMusicBed') ? document.getElementById('optMusicBed').value : 'lofi-warm';
       const jobId = 'job_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      activeJobId = jobId;
 
-      // UI Transitions (live backend status polling + indeterminate spinner; no fake timers)
+      // UI Transitions (live backend status polling + real progress bar or indeterminate indicator; no fake timers)
       document.getElementById('btnGenerate').disabled = true;
       document.getElementById('resultCard').classList.remove('active');
       document.getElementById('progressCard').classList.add('active');
       document.getElementById('progressStatusText').innerText = 'Starting job on backend...';
+      document.getElementById('progressPct').innerText = 'Starting...';
+      const provBadge = document.getElementById('progressProvider');
+      if (provBadge) {
+        provBadge.style.display = 'none';
+        provBadge.innerText = '';
+      }
+      const barWrap = document.getElementById('progressBarWrap');
+      const barFill = document.getElementById('progressBarFill');
+      if (barWrap && barFill) {
+        barWrap.style.display = 'none';
+        barFill.style.width = '0%';
+      }
+      const cancelBtn = document.getElementById('btnCancelGen');
+      if (cancelBtn) {
+        cancelBtn.style.display = 'inline-block';
+        cancelBtn.disabled = false;
+        cancelBtn.innerText = '✕ Cancel';
+      }
 
       secondsElapsed = 0;
       clearInterval(timerInterval);
@@ -1986,6 +2070,21 @@
             if (st.stageIndex) setStep(st.stageIndex);
             if (st.statusText) {
               document.getElementById('progressStatusText').innerText = st.statusText;
+            }
+            if (provBadge && st.provider) {
+              provBadge.style.display = 'inline-block';
+              provBadge.innerText = String(st.provider).toUpperCase();
+            }
+            if (!st.indeterminate && typeof st.progress === 'number') {
+              const pct = Math.max(0, Math.min(100, Math.round(st.progress * 100)));
+              document.getElementById('progressPct').innerText = pct + '%';
+              if (barWrap && barFill) {
+                barWrap.style.display = 'block';
+                barFill.style.width = pct + '%';
+              }
+            } else {
+              document.getElementById('progressPct').innerText = 'Working...';
+              if (barWrap) barWrap.style.display = 'none';
             }
           }
         } catch (e) {
@@ -2013,6 +2112,8 @@
             jobId,
             prompt: prompt || 'Video Narration',
             category,
+            computeMode,
+            model: selectedModel,
             voice,
             speed,
             duration: parseFloat(document.getElementById('optDuration')?.value || '10'),
@@ -2036,6 +2137,8 @@
 
         const data = await res.json();
         clearInterval(jobPollInterval);
+        if (cancelBtn) cancelBtn.style.display = 'none';
+        activeJobId = null;
         if (!data.ok || !data.videoUrl) {
           alert(`Generation failed [${data.stage || 'error'}]: ${data.error || 'No video was produced.'}`);
           document.getElementById('btnGenerate').disabled = false;
@@ -2047,11 +2150,30 @@
         showResult(data);
       } catch (err) {
         clearInterval(jobPollInterval);
+        if (cancelBtn) cancelBtn.style.display = 'none';
+        activeJobId = null;
         alert('Generation error: ' + err);
         document.getElementById('btnGenerate').disabled = false;
         document.getElementById('progressCard').classList.remove('active');
         clearInterval(timerInterval);
       }
+    }
+
+    async function cancelCurrentJob() {
+      if (!activeJobId) return;
+      const cancelBtn = document.getElementById('btnCancelGen');
+      if (cancelBtn) {
+        cancelBtn.disabled = true;
+        cancelBtn.innerText = 'Canceling...';
+      }
+      document.getElementById('progressStatusText').innerText = 'Requesting cancellation on provider...';
+      try {
+        await fetch('/api/cancel-job', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jobId: activeJobId })
+        });
+      } catch (e) {}
     }
 
     function showResult(data) {
@@ -2171,10 +2293,17 @@
     async function openSettings() {
       pendingClearKeys.clear();
       document.getElementById('settingsModal').classList.add('active');
+      document.getElementById('kaggleTestStatus').style.display = 'none';
+      document.getElementById('colabTestStatus').style.display = 'none';
       try {
         const res = await fetch('/api/config');
         const cfg = await res.json();
+        document.getElementById('cfgKaggleUrl').value = cfg.kaggleEndpoint || '';
+        document.getElementById('cfgKaggleToken').value = '';
+        document.getElementById('cfgKaggleToken').placeholder = cfg.kaggleTokenMasked || 'Kaggle Auth Token (from notebook Step 4)';
         document.getElementById('cfgColabUrl').value = cfg.colabEndpoint || '';
+        document.getElementById('cfgColabToken').value = '';
+        document.getElementById('cfgColabToken').placeholder = cfg.colabTokenMasked || 'Colab Auth Token (from notebook Step 4)';
         document.getElementById('cfgFalKey').value = '';
         document.getElementById('cfgReplicateToken').value = '';
         document.getElementById('cfgMaiToken').value = '';
@@ -2201,18 +2330,25 @@
 
     async function saveSettings() {
       const updates = {};
-      const colab = document.getElementById('cfgColabUrl').value.trim();
+      const kaggleUrl = document.getElementById('cfgKaggleUrl').value.trim();
+      const kaggleTok = document.getElementById('cfgKaggleToken').value.trim();
+      const colabUrl = document.getElementById('cfgColabUrl').value.trim();
+      const colabTok = document.getElementById('cfgColabToken').value.trim();
       const fal = document.getElementById('cfgFalKey').value.trim();
       const rep = document.getElementById('cfgReplicateToken').value.trim();
       const mai = document.getElementById('cfgMaiToken').value.trim();
       const comfy = document.getElementById('cfgComfyKey').value.trim();
 
-      updates.COLAB_VIDEO_ENDPOINT = colab;
+      updates.KAGGLE_VIDEO_ENDPOINT = kaggleUrl;
+      updates.COLAB_VIDEO_ENDPOINT = colabUrl;
+      if (kaggleTok) { updates.KAGGLE_API_TOKEN = kaggleTok; pendingClearKeys.delete('KAGGLE_API_TOKEN'); }
+      if (colabTok) { updates.COLAB_API_TOKEN = colabTok; pendingClearKeys.delete('COLAB_API_TOKEN'); }
       if (fal) { updates.FAL_KEY = fal; pendingClearKeys.delete('FAL_KEY'); }
       if (rep) { updates.REPLICATE_API_TOKEN = rep; pendingClearKeys.delete('REPLICATE_API_TOKEN'); }
       if (mai) { updates.MAITOKEN_API_KEY = mai; pendingClearKeys.delete('MAITOKEN_API_KEY'); }
       if (comfy) { updates.COMFY_API_KEY = comfy; pendingClearKeys.delete('COMFY_API_KEY'); }
-      if (colab) { pendingClearKeys.delete('COLAB_VIDEO_ENDPOINT'); }
+      if (kaggleUrl) { pendingClearKeys.delete('KAGGLE_VIDEO_ENDPOINT'); }
+      if (colabUrl) { pendingClearKeys.delete('COLAB_VIDEO_ENDPOINT'); }
 
       updates.clearKeys = Array.from(pendingClearKeys);
 
@@ -2224,7 +2360,7 @@
         });
         const d = await res.json();
         pendingClearKeys.clear();
-        if (colab) {
+        if (kaggleUrl || colabUrl) {
           const catEl = document.getElementById('optCategory');
           if (catEl) catEl.value = 'cloud_gpu';
         }
@@ -2235,35 +2371,78 @@
       }
     }
 
-    async function testCloudConnection() {
-      const url = document.getElementById('cfgColabUrl').value.trim();
-      const statusBox = document.getElementById('cloudTestStatus');
+    function renderCloudProbeResult(statusBox, provider, data) {
+      statusBox.style.display = 'block';
+      if (data.ok) {
+        const gpu = data.gpu_name || 'Cloud GPU';
+        const avail = data.available_vram_mb ?? '?';
+        const total = data.total_vram_mb ?? '?';
+        const model = data.loaded_model || 'ready';
+        const resList = Array.isArray(data.supported_resolutions) && data.supported_resolutions.length
+          ? data.supported_resolutions.join(', ')
+          : 'vertical/horizontal';
+        const maxClip = data.max_clip_seconds ? `${data.max_clip_seconds}s max/clip` : '';
+        statusBox.style.color = '#10b981';
+        statusBox.textContent = `✅ ${provider.toUpperCase()} Online | GPU: ${gpu} | VRAM: ${avail}/${total} MB free | Model: ${model} | Capabilities: ${resList}${maxClip ? ' • ' + maxClip : ''}`;
+      } else {
+        statusBox.style.color = '#ef4444';
+        const etype = data.error_type ? `[${data.error_type}] ` : '';
+        statusBox.textContent = `❌ ${etype}${data.error || 'Failed to connect.'}`;
+      }
+    }
+
+    async function testCloudConnection(provider) {
+      const prov = (provider === 'kaggle' || provider === 'colab') ? provider : 'colab';
+      const urlEl = document.getElementById(prov === 'kaggle' ? 'cfgKaggleUrl' : 'cfgColabUrl');
+      const tokEl = document.getElementById(prov === 'kaggle' ? 'cfgKaggleToken' : 'cfgColabToken');
+      const statusBox = document.getElementById(prov === 'kaggle' ? 'kaggleTestStatus' : 'colabTestStatus');
+      const url = urlEl ? urlEl.value.trim() : '';
+      const token = tokEl ? tokEl.value.trim() : '';
+
       if (!url) {
         statusBox.style.display = 'block';
         statusBox.style.color = '#ef4444';
-        statusBox.textContent = '❌ Please enter a Cloudflare tunnel URL first.';
+        statusBox.textContent = `❌ Please enter the ${prov.toUpperCase()} tunnel URL first.`;
         return;
       }
       statusBox.style.display = 'block';
       statusBox.style.color = '#3b82f6';
-      statusBox.textContent = '⏳ Testing connection to Cloud GPU...';
+      statusBox.textContent = `⏳ Probing ${prov.toUpperCase()} inference API (/api/health)...`;
       try {
         const res = await fetch('/api/test-cloud', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url })
+          body: JSON.stringify({ provider: prov, url, token })
         });
         const data = await res.json();
-        if (data.ok) {
-          statusBox.style.color = '#10b981';
-          statusBox.textContent = '✅ ' + (data.message || 'Connected successfully!');
-        } else {
-          statusBox.style.color = '#ef4444';
-          statusBox.textContent = '❌ ' + (data.error || 'Failed to connect.');
-        }
+        renderCloudProbeResult(statusBox, prov, data);
       } catch (e) {
         statusBox.style.color = '#ef4444';
         statusBox.textContent = '❌ Network error: ' + e;
+      }
+    }
+
+    async function loadCloudCapabilities() {
+      const box = document.getElementById('cloudCapabilitiesSummary');
+      if (!box) return;
+      box.style.display = 'block';
+      box.style.color = '#94a3b8';
+      box.textContent = '⏳ Checking local GPU and configured Kaggle/Colab endpoints...';
+      try {
+        const res = await fetch('/api/cloud/capabilities');
+        const data = await res.json();
+        const k = data.providers?.kaggle || {};
+        const c = data.providers?.colab || {};
+        const parts = [
+          `Local: ${data.localGpu?.name || 'RTX 2050'} (${data.localGpu?.vramMb || 4096} MB, heavy diffusion blocked)`,
+          `Kaggle: ${k.ok ? '✅ ' + k.gpu_name + ' (' + k.loaded_model + ')' : '⚪ ' + (k.error || 'Offline')}`,
+          `Colab: ${c.ok ? '✅ ' + c.gpu_name + ' (' + c.loaded_model + ')' : '⚪ ' + (c.error || 'Offline')}`,
+          `Auto Pick: ${data.recommendedAuto ? data.recommendedAuto.toUpperCase() : 'None available'}`
+        ];
+        box.textContent = parts.join('  |  ');
+      } catch (e) {
+        box.style.color = '#ef4444';
+        box.textContent = '❌ Could not load capabilities: ' + e;
       }
     }
 

@@ -109,6 +109,8 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/job-status":
             job_id = query.get("id", [""])[0]
             self.handle_get_job_status(job_id)
+        elif path == "/api/cloud/capabilities":
+            self.handle_get_cloud_capabilities()
         elif path == "/api/config":
             self.handle_get_config()
         elif path == "/api/voices":
@@ -178,6 +180,8 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.handle_generate_from_prompt(body)
             elif path == "/api/test-cloud":
                 self.handle_test_cloud(body)
+            elif path == "/api/cancel-job":
+                self.handle_cancel_job(body)
             else:
                 self.send_error(404, "Unknown API endpoint")
         except json.JSONDecodeError as e:
@@ -209,7 +213,12 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_json({
             "ok": True,
+            "kaggleEndpoint": env.get("KAGGLE_VIDEO_ENDPOINT", ""),
+            "hasKaggleToken": bool(env.get("KAGGLE_API_TOKEN")),
+            "kaggleTokenMasked": mask(env.get("KAGGLE_API_TOKEN")),
             "colabEndpoint": env.get("COLAB_VIDEO_ENDPOINT", ""),
+            "hasColabToken": bool(env.get("COLAB_API_TOKEN")),
+            "colabTokenMasked": mask(env.get("COLAB_API_TOKEN")),
             "hunyuanEndpoint": env.get("HUNYUAN_ENDPOINT", ""),
             "freevideoEndpoint": env.get("FREEVIDEO_ENDPOINT", ""),
             "longcatEndpoint": env.get("LONGCAT_ENDPOINT", ""),
@@ -224,8 +233,8 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         })
 
     def handle_save_config(self, body):
-        url_keys = {"COLAB_VIDEO_ENDPOINT", "HUNYUAN_ENDPOINT", "FREEVIDEO_ENDPOINT", "LONGCAT_ENDPOINT", "TALKING_HEAD_ENDPOINT"}
-        cred_keys = {"FAL_KEY", "REPLICATE_API_TOKEN", "MAITOKEN_API_KEY", "COMFY_API_KEY"}
+        url_keys = {"KAGGLE_VIDEO_ENDPOINT", "COLAB_VIDEO_ENDPOINT", "HUNYUAN_ENDPOINT", "FREEVIDEO_ENDPOINT", "LONGCAT_ENDPOINT", "TALKING_HEAD_ENDPOINT"}
+        cred_keys = {"KAGGLE_API_TOKEN", "COLAB_API_TOKEN", "CLOUD_API_TOKEN", "FAL_KEY", "REPLICATE_API_TOKEN", "MAITOKEN_API_KEY", "COMFY_API_KEY"}
         all_keys = url_keys | cred_keys
         updates = {}
         clear_keys = set()
@@ -253,24 +262,64 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_json({"ok": True, "cleared": sorted(clear_keys), "message": "Settings updated successfully."})
 
     def handle_test_cloud(self, body):
-        url = body.get("url", "").strip().rstrip("/")
+        from tools import cloud_gpu_client
+        env = load_env_dict()
+        provider = (body.get("provider") or "cloud").strip().lower()
+        url = (body.get("url") or "").strip().rstrip("/")
+        token = (body.get("token") or "").strip()
+
         if not url:
-            return self.send_json({"ok": False, "error": "No URL provided."})
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "VideoAI/1.0"})
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                code = resp.status
-                raw = resp.read(4096).decode("utf-8", errors="replace")
-                try:
-                    payload = json.loads(raw)
-                    engine = payload.get("engine") or payload.get("status") or "Online"
-                    return self.send_json({"ok": True, "message": f"Connected to Cloud GPU ({engine}, HTTP {code})"})
-                except Exception:
-                    if "<html" in raw.lower():
-                        return self.send_json({"ok": False, "error": f"Endpoint returned HTML (likely ComfyUI/web page, HTTP {code}), not VideoAI FastAPI (/api/generate)."})
-                    return self.send_json({"ok": True, "message": f"Successfully connected to Cloud GPU! (Status: {code})"})
-        except Exception as e:
-            return self.send_json({"ok": False, "error": f"Failed to reach Cloud GPU: {redact_secrets(str(e))}"})
+            if provider == "kaggle":
+                url = env.get("KAGGLE_VIDEO_ENDPOINT", "").strip()
+            elif provider == "colab":
+                url = env.get("COLAB_VIDEO_ENDPOINT", "").strip()
+        if not token:
+            if provider == "kaggle":
+                token = env.get("KAGGLE_API_TOKEN", "").strip() or env.get("CLOUD_API_TOKEN", "").strip()
+            elif provider == "colab":
+                token = env.get("COLAB_API_TOKEN", "").strip() or env.get("CLOUD_API_TOKEN", "").strip()
+
+        res = cloud_gpu_client.probe_cloud_endpoint(url, token=token, provider_name=provider)
+        if res.get("ok"):
+            gpu_name = res.get("gpu_name", "Cloud GPU")
+            avail = res.get("available_vram_mb", 0)
+            tot = res.get("total_vram_mb", 0)
+            model = res.get("loaded_model") or "ready"
+            res["message"] = f"Connected to {provider.upper()} ({gpu_name}, {avail}/{tot} MB free, model: {model})"
+        return self.send_json(res)
+
+    def handle_get_cloud_capabilities(self):
+        from tools import cloud_gpu_client
+        env = load_env_dict()
+        endpoints = cloud_gpu_client.get_configured_endpoints(env)
+        providers = {}
+        for pname in ("kaggle", "colab"):
+            cfg = endpoints[pname]
+            if cfg["url"]:
+                providers[pname] = cloud_gpu_client.probe_cloud_endpoint(cfg["url"], token=cfg["token"], provider_name=pname, timeout=6.0)
+            else:
+                providers[pname] = {"ok": False, "configured": False, "provider": pname, "error": f"No {pname} URL configured."}
+        auto_pick = cloud_gpu_client.resolve_compute_provider(compute_mode="auto", requested_category="cloud_gpu", env=env)
+        self.send_json({
+            "ok": True,
+            "localGpu": {"name": "NVIDIA GeForce RTX 2050", "vramMb": 4096, "heavyDiffusionSupported": False},
+            "providers": providers,
+            "recommendedAuto": auto_pick.get("provider") if auto_pick.get("ok") else None,
+            "paidConfigured": {
+                "comfy": bool(env.get("COMFY_API_KEY") or env.get("COMFY_CLOUD_API_KEY")),
+                "fal": bool(env.get("FAL_KEY")),
+                "replicate": bool(env.get("REPLICATE_API_TOKEN")),
+            },
+        })
+
+    def handle_cancel_job(self, body):
+        from tools import cloud_gpu_client
+        job_id = str(body.get("jobId") or "").strip()
+        if not job_id:
+            return self.send_json({"ok": False, "error": "Missing jobId"}, status=400)
+        res = cloud_gpu_client.cancel_client_job(job_id)
+        set_job_status(job_id, status="canceled", statusText="Cancellation requested by user...", indeterminate=False)
+        return self.send_json({"ok": True, "jobId": job_id, **res})
 
     def handle_get_voices(self):
         try:
@@ -1017,10 +1066,14 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         }, indent=2, ensure_ascii=False), encoding="utf-8")
 
         # 3. Video Generation / Input Resolution (isolated inside job_dir)
-        set_job_status(job_id, stageIndex=3, stage="video_generation", statusText=f"Generating / validating visual footage ({category})...", indeterminate=True)
+        compute_mode = (body.get("computeMode") or "auto").strip().lower()
+        requested_model = (body.get("model") or "auto").strip()
+        active_provider = compute_mode
+        set_job_status(job_id, stageIndex=3, stage="video_generation", statusText=f"Generating / validating visual footage ({category})...", provider=active_provider, indeterminate=True)
         raw_video = None
 
         if imported_video_path:
+            active_provider = "local_upload"
             try:
                 p_imp = _resolve_safe_path(imported_video_path)
             except ValueError as e:
@@ -1032,6 +1085,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             append_job_log(log_path, f"Using uploaded video: {p_imp.name} ({imp_check['duration']:.2f}s)")
 
         elif category == "avatar":
+            active_provider = "avatar"
             avatar_img_path = body.get("avatarPath")
             demo_preset = body.get("demoAsset")
             if avatar_img_path:
@@ -1067,6 +1121,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             raw_video = out_avatar_mp4
 
         elif category == "storyboard":
+            active_provider = "storyboard"
             persona_id = body.get("persona", "3d_cartoon")
             scenes_count = int(body.get("scenesCount", 4))
             c_scenes = body.get("scenes") or custom_scenes
@@ -1078,6 +1133,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             raw_video = Path(res_sb["raw_video"])
 
         elif category in ["cinema", "cinema-video"]:
+            active_provider = "cinema_local"
             from tools.cinema_studio import generate_cinema_short
             res_cin = generate_cinema_short(
                 prompt,
@@ -1096,58 +1152,93 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 return fail_job(res_cin.get("stage", "video_generation"), res_cin.get("error") or "Cinema Studio generation failed.")
             raw_video = Path(res_cin["raw_video"])
 
-        elif category == "cloud_gpu":
+        elif category in ["cloud_gpu", "hunyuan", "freevideo", "longcat", "wan", "kling"]:
+            from tools import cloud_gpu_client
             env = load_env_dict()
-            colab_endpoint = env.get("COLAB_VIDEO_ENDPOINT", "").strip()
-            if not colab_endpoint:
-                return fail_job("gpu_connection", "No Cloud GPU Tunnel URL configured in Settings.", status_code=400)
-            import tools.gen_hunyuan as gh
-            out_colab = raw_dir / "cloud_gpu_raw.mp4"
-            ok_colab = gh.generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
-            append_job_log(log_path, f"Cloud GPU ok={ok_colab} err={gh.LAST_CLOUD_ERROR}")
-            if not ok_colab or not out_colab.exists():
-                detail = gh.LAST_CLOUD_ERROR or "Cloud GPU tunnel unreachable or job failed."
-                if "11001" in detail or "530" in detail or "getaddrinfo" in detail:
-                    detail += " -> Cloud GPU tunnel expired/stopped. Re-run the notebook cell and update Settings."
-                return fail_job("gpu_connection", detail)
-            raw_video = out_colab
+            # Resolve explicit model if caller picked a specific core without overriding model parameter
+            core_model_map = {
+                "hunyuan": "hunyuan-video",
+                "freevideo": "freevideo",
+                "longcat": "longcat-video",
+            }
+            eff_model = requested_model
+            if eff_model == "auto" and category in core_model_map:
+                eff_model = core_model_map[category]
 
-        elif category == "hunyuan":
-            out_hunyuan = raw_dir / "hunyuan_raw.mp4"
-            cmd_hunyuan = [py_exe, str(ROOT / "tools" / "gen_hunyuan.py"), "--prompt", prompt, "--out", str(out_hunyuan)]
-            rc, out, err = run_subprocess_safe(cmd_hunyuan, cwd=ROOT, timeout=900)
-            append_job_log(log_path, f"Hunyuan rc={rc} out={out[-400:]} err={err[-400:]}")
-            if rc != 0 or not out_hunyuan.exists():
-                return fail_job("video_generation", f"HunyuanVideo failed: {err or out or f'exit code {rc}'}")
-            raw_video = out_hunyuan
+            prov_res = cloud_gpu_client.resolve_compute_provider(
+                compute_mode=compute_mode,
+                requested_category=category,
+                requested_model=eff_model,
+                env=env,
+            )
+            if not prov_res.get("ok"):
+                return fail_job(prov_res.get("stage", "gpu_connection"), prov_res.get("error") or "No compatible compute provider available.")
 
-        elif category == "freevideo":
-            out_freevideo = raw_dir / "freevideo_raw.mp4"
-            cmd_fv = [py_exe, str(ROOT / "tools" / "gen_freevideo.py"), "--prompt", prompt, "--out", str(out_freevideo)]
-            rc, out, err = run_subprocess_safe(cmd_fv, cwd=ROOT, timeout=900)
-            append_job_log(log_path, f"FreeVideo rc={rc} out={out[-400:]} err={err[-400:]}")
-            if rc != 0 or not out_freevideo.exists():
-                return fail_job("video_generation", f"FreeVideo failed: {err or out or f'exit code {rc}'}")
-            raw_video = out_freevideo
+            active_provider = prov_res["provider"]
+            append_job_log(log_path, f"Resolved compute provider={active_provider} model={prov_res.get('model')}")
+            set_job_status(job_id, provider=active_provider, statusText=f"Connected to {active_provider.upper()} ({prov_res.get('capabilities', {}).get('gpu_name', 'GPU')})...")
 
-        elif category == "longcat":
-            out_longcat = raw_dir / "longcat_raw.mp4"
-            cmd_lc = [py_exe, str(ROOT / "tools" / "gen_longcat.py"), "--prompt", prompt, "--out", str(out_longcat)]
-            rc, out, err = run_subprocess_safe(cmd_lc, cwd=ROOT, timeout=900)
-            append_job_log(log_path, f"LongCat rc={rc} out={out[-400:]} err={err[-400:]}")
-            if rc != 0 or not out_longcat.exists():
-                return fail_job("video_generation", f"LongCat-Video failed: {err or out or f'exit code {rc}'}")
-            raw_video = out_longcat
+            if active_provider in ("kaggle", "colab"):
+                out_cloud = raw_dir / f"{active_provider}_raw.mp4"
 
-        elif category in ["wan", "kling"]:
-            out_comfy = raw_dir / f"{category}_raw.mp4"
-            from tools import comfy_client
-            model_name = "kling/kling-3.0-turbo" if category == "kling" else "wan/wan2.5-t2v-preview"
-            res_cf = comfy_client.generate_video(prompt, out_comfy, model=model_name, duration=int(target_duration))
-            append_job_log(log_path, f"Comfy Router ok={res_cf.get('ok')} err={res_cf.get('error')}")
-            if not res_cf.get("ok") or not out_comfy.exists():
-                return fail_job("video_generation", f"Comfy Router failed: {res_cf.get('error') or res_cf.get('message') or 'No video returned'}")
-            raw_video = out_comfy
+                def _cloud_prog(prog_val: float, msg_text: str):
+                    set_job_status(
+                        job_id,
+                        stageIndex=3,
+                        stage="video_generation",
+                        provider=active_provider,
+                        progress=round(float(prog_val), 3),
+                        statusText=f"[{active_provider.upper()}] {msg_text}",
+                        indeterminate=False,
+                    )
+
+                res_seg = cloud_gpu_client.generate_segmented_video(
+                    endpoint_url=prov_res["endpoint"],
+                    prompt=prompt,
+                    out_path=out_cloud,
+                    raw_dir=raw_dir,
+                    total_duration=target_duration,
+                    model=prov_res.get("model") or "auto",
+                    aspect_ratio=body.get("aspectRatio", "9:16"),
+                    token=prov_res.get("token", ""),
+                    client_job_id=job_id,
+                    progress_cb=_cloud_prog,
+                )
+                cloud_gpu_client.clear_client_job(job_id)
+                append_job_log(log_path, f"Cloud segmented result ok={res_seg.get('ok')} stage={res_seg.get('stage')} err={res_seg.get('error')}")
+                if not res_seg.get("ok"):
+                    return fail_job(res_seg.get("stage", "video_generation"), res_seg.get("error") or "Cloud GPU generation failed.")
+                raw_video = out_cloud
+
+            elif active_provider == "paid":
+                if category in ["wan", "kling"]:
+                    out_comfy = raw_dir / f"{category}_raw.mp4"
+                    from tools import comfy_client
+                    model_name = "kling/kling-3.0-turbo" if category == "kling" else "wan/wan2.5-t2v-preview"
+                    res_cf = comfy_client.generate_video(prompt, out_comfy, model=model_name, duration=int(target_duration))
+                    append_job_log(log_path, f"Comfy Router ok={res_cf.get('ok')} err={res_cf.get('error')}")
+                    if not res_cf.get("ok") or not out_comfy.exists():
+                        return fail_job("video_generation", f"Comfy Router failed: {res_cf.get('error') or 'No video returned'}")
+                    raw_video = out_comfy
+                elif category == "hunyuan":
+                    out_hunyuan = raw_dir / "hunyuan_raw.mp4"
+                    prov_flag = "fal" if env.get("FAL_KEY") else "replicate"
+                    cmd_hunyuan = [py_exe, str(ROOT / "tools" / "gen_hunyuan.py"), "--prompt", prompt, "--out", str(out_hunyuan), "--provider", prov_flag, "--duration", str(target_duration)]
+                    rc, out, err = run_subprocess_safe(cmd_hunyuan, cwd=ROOT, timeout=900)
+                    append_job_log(log_path, f"Hunyuan paid rc={rc} out={out[-400:]} err={err[-400:]}")
+                    if rc != 0 or not out_hunyuan.exists():
+                        return fail_job("video_generation", f"HunyuanVideo failed: {err or out or f'exit code {rc}'}")
+                    raw_video = out_hunyuan
+                elif category == "freevideo":
+                    out_freevideo = raw_dir / "freevideo_raw.mp4"
+                    cmd_fv = [py_exe, str(ROOT / "tools" / "gen_freevideo.py"), "--prompt", prompt, "--out", str(out_freevideo), "--provider", "fal", "--duration", str(target_duration)]
+                    rc, out, err = run_subprocess_safe(cmd_fv, cwd=ROOT, timeout=900)
+                    append_job_log(log_path, f"FreeVideo paid rc={rc} out={out[-400:]} err={err[-400:]}")
+                    if rc != 0 or not out_freevideo.exists():
+                        return fail_job("video_generation", f"FreeVideo failed: {err or out or f'exit code {rc}'}")
+                    raw_video = out_freevideo
+                else:
+                    return fail_job("provider_configuration", f"Category '{category}' has no configured paid API backend.")
 
         else:
             return fail_job("input_validation", f"Unsupported generation core '{category}'.", status_code=400)
@@ -1207,13 +1298,14 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         voice_url = ("/" + str(voice_out_wav.relative_to(ROOT)).replace("\\", "/")) if voice_out_wav.exists() else None
         log_url = "/" + str(log_path.relative_to(ROOT)).replace("\\", "/")
 
-        set_job_status(job_id, status="done", stageIndex=5, stage="completed", statusText="Video ready & validated.", videoUrl=video_url, indeterminate=False)
-        append_job_log(log_path, f"COMPLETED final_short={final_short_path.name} duration={final_check['duration']:.2f}s size={final_check['size']}")
+        set_job_status(job_id, status="done", stageIndex=5, stage="completed", statusText="Video ready & validated.", provider=active_provider, progress=1.0, videoUrl=video_url, indeterminate=False)
+        append_job_log(log_path, f"COMPLETED provider={active_provider} final_short={final_short_path.name} duration={final_check['duration']:.2f}s size={final_check['size']}")
 
         self.send_json({
             "ok": True,
             "jobId": job_id,
             "id": job_id,
+            "provider": active_provider,
             "title": title,
             "script": script_text,
             "videoUrl": video_url,

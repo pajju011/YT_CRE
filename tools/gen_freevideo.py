@@ -39,39 +39,38 @@ def load_env():
                     env[k.strip()] = v.strip().strip('"').strip("'")
     return {**env, **os.environ}
 
-def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16"):
-    """Sends request to FreeVideo running inside Google Colab."""
-    print(f"Connecting to FreeVideo on Google Colab / Tunnel: {endpoint_url}...")
-    endpoint_url = endpoint_url.rstrip("/")
-    api_url = f"{endpoint_url}/api/generate" if not endpoint_url.endswith("/api/generate") else endpoint_url
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-    payload = {
-        "model": "freevideo",
-        "prompt": prompt,
-        "aspect_ratio": aspect_ratio
-    }
+from tools.cloud_gpu_client import generate_clip
+from tools.pipeline_utils import load_env_dict, redact_secrets, validate_media_file
 
-    req = urllib.request.Request(
-        api_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "VideoAI/1.0"}
+LAST_FREEVIDEO_ERROR = ""
+
+
+def load_env():
+    return load_env_dict()
+
+
+def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16", duration=5.0, token=""):
+    """Sends request to Cloud GPU tunnel using standardized async v2 API."""
+    global LAST_FREEVIDEO_ERROR
+    LAST_FREEVIDEO_ERROR = ""
+    res = generate_clip(
+        endpoint_url=endpoint_url,
+        prompt=prompt,
+        out_path=Path(out_path),
+        model="freevideo",
+        aspect_ratio=aspect_ratio,
+        duration=float(duration),
+        token=token,
     )
-
-    try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            data = json.loads(resp.read().decode())
-            video_url = data.get("video_url") or data.get("url")
-            if video_url:
-                if video_url.startswith("/"):
-                    video_url = f"{endpoint_url}{video_url}"
-                print(f"Downloading video from FreeVideo Colab tunnel: {video_url}...")
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                urllib.request.urlretrieve(video_url, str(out_path))
-                print(f"✓ Video saved to: {out_path}")
-                return True
-    except Exception as e:
-        print(f"[FreeVideo Colab Error] {e}")
-        return False
+    if res.get("ok"):
+        return True
+    LAST_FREEVIDEO_ERROR = redact_secrets(res.get("error") or "FreeVideo cloud generation failed.")
+    sys.stderr.write(f"[FreeVideo Cloud Error] {LAST_FREEVIDEO_ERROR}\n")
+    return False
 
 def generate_via_local_freevideo(prompt, out_path, local_bin):
     """Executes local FreeVideo CLI if present."""
@@ -121,38 +120,48 @@ def generate_via_fal_minimax(prompt, out_path, key):
     poll_url = f"https://queue.fal.run/fal-ai/minimax-video/requests/{request_id}/status"
     print(f"Queued on Fal MiniMax (ID: {request_id}). Waiting for video...")
 
-    while True:
+    deadline = time.time() + 600
+    while time.time() < deadline:
         time.sleep(3)
         poll_req = urllib.request.Request(poll_url, headers=headers)
-        with urllib.request.urlopen(poll_req) as resp:
+        with urllib.request.urlopen(poll_req, timeout=30) as resp:
             status_data = json.loads(resp.read().decode())
             status = status_data.get("status")
             print(f"  Status: {status}...")
 
             if status == "COMPLETED":
                 res_url = f"https://queue.fal.run/fal-ai/minimax-video/requests/{request_id}"
-                with urllib.request.urlopen(urllib.request.Request(res_url, headers=headers)) as r_resp:
+                with urllib.request.urlopen(urllib.request.Request(res_url, headers=headers), timeout=30) as r_resp:
                     res_data = json.loads(r_resp.read().decode())
                     video_url = res_data.get("video", {}).get("url")
                     if video_url:
                         out_path.parent.mkdir(parents=True, exist_ok=True)
                         urllib.request.urlretrieve(video_url, str(out_path))
+                        vcheck = validate_media_file(out_path, require_video=True, require_audio=False, check_decode=True)
+                        if not vcheck.get("ok"):
+                            sys.stderr.write(f"Downloaded Fal video invalid: {vcheck.get('error')}\n")
+                            return False
                         print(f"✓ Video saved to: {out_path}")
                         return True
             elif status in ("FAILED", "ERROR"):
                 print("Generation failed on Fal MiniMax")
                 return False
+    print("Fal MiniMax generation timed out.")
+    return False
 
 def main():
     parser = argparse.ArgumentParser(description="FlashML FreeVideo Client")
     parser.add_argument("--prompt", required=True, help="Video prompt")
     parser.add_argument("--out", default="output/freevideo.mp4", help="Output MP4 path")
     parser.add_argument("--provider", choices=["auto", "colab", "local", "fal"], default="auto")
+    parser.add_argument("--aspect", default="9:16", help="Aspect ratio")
+    parser.add_argument("--duration", type=float, default=5.0, help="Target clip duration in seconds")
     args = parser.parse_args()
 
     env = load_env()
     out_path = Path(args.out).resolve()
-    colab_endpoint = env.get("FREEVIDEO_ENDPOINT") or env.get("COLAB_VIDEO_ENDPOINT")
+    colab_endpoint = env.get("FREEVIDEO_ENDPOINT") or env.get("KAGGLE_VIDEO_ENDPOINT") or env.get("COLAB_VIDEO_ENDPOINT")
+    token = env.get("KAGGLE_API_TOKEN") or env.get("COLAB_API_TOKEN") or env.get("CLOUD_API_TOKEN") or ""
     fal_key = env.get("FAL_KEY")
     local_bin = None
     for candidate in [ROOT / "tools" / "freevideo" / "FreeVideo.exe", Path("C:/FreeVideo/FreeVideo.exe")]:
@@ -173,23 +182,21 @@ def main():
             print("FlashML FreeVideo (MiniMax H3 Engine)")
             print("=" * 60)
             print("Notice: FreeVideo requires at least 8GB VRAM (your GPU has 4GB VRAM).")
-            print("To generate with FreeVideo:")
-            print("  Option 1 (100% Free): Launch the Google Colab Notebook in `colab/VideoAI_Unified_Studio.ipynb`")
-            print("           and set COLAB_VIDEO_ENDPOINT=<your-tunnel-url> in .env")
-            print("  Option 2: Add FAL_KEY in .env (fal.ai/dashboard/keys)")
-            print("  Option 3: Download FreeVideo from github.com/FlashML-org/FreeVideo into tools/freevideo")
+            print("To generate on free Cloud GPU: follow CLOUD_GPU_SETUP.md")
             print("=" * 60)
             sys.exit(1)
 
     success = False
     if provider == "colab" and colab_endpoint:
-        success = generate_via_colab_tunnel(args.prompt, out_path, colab_endpoint)
+        success = generate_via_colab_tunnel(args.prompt, out_path, colab_endpoint, aspect_ratio=args.aspect, duration=args.duration, token=token)
     elif provider == "local" and local_bin:
         success = generate_via_local_freevideo(args.prompt, out_path, local_bin)
     elif provider == "fal" and fal_key:
         success = generate_via_fal_minimax(args.prompt, out_path, fal_key)
 
     if not success:
+        if LAST_FREEVIDEO_ERROR:
+            sys.stderr.write(LAST_FREEVIDEO_ERROR + "\n")
         sys.exit(1)
 
 if __name__ == "__main__":

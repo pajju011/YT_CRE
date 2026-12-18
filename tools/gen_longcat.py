@@ -25,52 +25,37 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.cloud_gpu_client import generate_clip
+from tools.pipeline_utils import load_env_dict, redact_secrets, validate_media_file
+
+LAST_LONGCAT_ERROR = ""
+
 
 def load_env():
-    env = {}
-    p = ROOT / ".env"
-    if p.exists():
-        with open(p, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    env[k.strip()] = v.strip().strip('"').strip("'")
-    return {**env, **os.environ}
+    return load_env_dict()
 
-def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16"):
-    """Sends prompt to LongCat-Video running on Google Colab."""
-    print(f"Connecting to Meituan LongCat-Video on Colab tunnel: {endpoint_url}...")
-    endpoint_url = endpoint_url.rstrip("/")
-    api_url = f"{endpoint_url}/api/generate" if not endpoint_url.endswith("/api/generate") else endpoint_url
 
-    payload = {
-        "model": "longcat-video",
-        "prompt": prompt,
-        "aspect_ratio": aspect_ratio
-    }
-
-    req = urllib.request.Request(
-        api_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "VideoAI/1.0"}
+def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16", duration=5.0, token=""):
+    """Sends prompt to Cloud GPU tunnel using standardized async v2 API."""
+    global LAST_LONGCAT_ERROR
+    LAST_LONGCAT_ERROR = ""
+    res = generate_clip(
+        endpoint_url=endpoint_url,
+        prompt=prompt,
+        out_path=Path(out_path),
+        model="longcat-video",
+        aspect_ratio=aspect_ratio,
+        duration=float(duration),
+        token=token,
     )
-
-    try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            data = json.loads(resp.read().decode())
-            video_url = data.get("video_url") or data.get("url")
-            if video_url:
-                if video_url.startswith("/"):
-                    video_url = f"{endpoint_url}{video_url}"
-                print(f"Downloading video from LongCat Colab tunnel: {video_url}...")
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                urllib.request.urlretrieve(video_url, str(out_path))
-                print(f"✓ Video saved to: {out_path}")
-                return True
-    except Exception as e:
-        print(f"[LongCat Colab Error] {e}")
-        return False
+    if res.get("ok"):
+        return True
+    LAST_LONGCAT_ERROR = redact_secrets(res.get("error") or "LongCat-Video cloud generation failed.")
+    sys.stderr.write(f"[LongCat Cloud Error] {LAST_LONGCAT_ERROR}\n")
+    return False
 
 def generate_via_hf_spaces(prompt, out_path, aspect_ratio="9:16"):
     """Queries Hugging Face Space for Meituan LongCat."""
@@ -103,11 +88,14 @@ def main():
     parser.add_argument("--prompt", required=True, help="Video prompt")
     parser.add_argument("--out", default="output/longcat.mp4", help="Output MP4 path")
     parser.add_argument("--provider", choices=["auto", "colab", "hf"], default="auto")
+    parser.add_argument("--aspect", default="9:16", help="Aspect ratio")
+    parser.add_argument("--duration", type=float, default=5.0, help="Target clip duration in seconds")
     args = parser.parse_args()
 
     env = load_env()
     out_path = Path(args.out).resolve()
-    colab_endpoint = env.get("LONGCAT_ENDPOINT") or env.get("COLAB_VIDEO_ENDPOINT")
+    colab_endpoint = env.get("LONGCAT_ENDPOINT") or env.get("KAGGLE_VIDEO_ENDPOINT") or env.get("COLAB_VIDEO_ENDPOINT")
+    token = env.get("KAGGLE_API_TOKEN") or env.get("COLAB_API_TOKEN") or env.get("CLOUD_API_TOKEN") or ""
 
     provider = args.provider
     if provider == "auto":
@@ -118,20 +106,19 @@ def main():
             print("Meituan LongCat-Video (13.6B Parameters)")
             print("=" * 60)
             print("Notice: LongCat-Video requires 16GB–40GB VRAM (your GPU has 4GB VRAM).")
-            print("To generate with LongCat-Video:")
-            print("  Option 1 (100% Free): Launch the Google Colab Notebook in `colab/VideoAI_Unified_Studio.ipynb`")
-            print("           and set COLAB_VIDEO_ENDPOINT=<your-tunnel-url> in .env")
-            print("  Option 2: Use huggingface.co/spaces/meituan-longcat/LongCat-Video")
+            print("To generate on free Cloud GPU: follow CLOUD_GPU_SETUP.md")
             print("=" * 60)
             sys.exit(1)
 
     success = False
     if provider == "colab" and colab_endpoint:
-        success = generate_via_colab_tunnel(args.prompt, out_path, colab_endpoint)
+        success = generate_via_colab_tunnel(args.prompt, out_path, colab_endpoint, aspect_ratio=args.aspect, duration=args.duration, token=token)
     elif provider == "hf":
         success = generate_via_hf_spaces(args.prompt, out_path)
 
     if not success:
+        if LAST_LONGCAT_ERROR:
+            sys.stderr.write(LAST_LONGCAT_ERROR + "\n")
         sys.exit(1)
 
 if __name__ == "__main__":
