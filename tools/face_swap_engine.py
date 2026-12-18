@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+YUNET_MODEL_PATH = ROOT / "models" / "face_detection_yunet_2023mar.onnx"
+_YUNET_DETECTOR = None
+
 # Built-in face swap target templates
 PRESET_TARGETS = {
     "dancing_girl": {
@@ -34,7 +37,7 @@ PRESET_TARGETS = {
         "name": "Cute 3D Dancing Girl",
         "category": "3d_cartoon",
         "image_path": str(ROOT / "media" / "projects" / "dancing-girl" / "b1-dance.png"),
-        "video_path": str(ROOT / "shorts" / "short-14-dance" / "output" / "short-14-dance-final.mp4"),
+        "video_path": str(ROOT / "shorts" / "short-14-dance" / "output" / "final_short.mp4"),
         "desc": "Joyful 3D cartoon girl dancing with cheerful rhythm"
     },
     "sammy_pixar": {
@@ -42,6 +45,7 @@ PRESET_TARGETS = {
         "name": "Sammy (3D Pixar Hero)",
         "category": "3d_cartoon",
         "image_path": str(ROOT / "media" / "projects" / "dancing-girl" / "b2-dance.png"),
+        "video_path": str(ROOT / "shorts" / "short-14-dance" / "output" / "final_short.mp4"),
         "desc": "Adorable Pixar 3D hero with expressive eyes and stylized hoodie"
     },
     "cinematic_maya": {
@@ -49,6 +53,7 @@ PRESET_TARGETS = {
         "name": "Cinematic Explorer (Maya)",
         "category": "cinematic",
         "image_path": str(ROOT / "media" / "projects" / "dancing-girl" / "b3-dance.png"),
+        "video_path": str(ROOT / "shorts" / "short-cinema" / "output" / "cinema_raw.mp4"),
         "desc": "Charismatic movie protagonist with volumetric rim lighting"
     },
     "cyberpunk_kael": {
@@ -56,17 +61,48 @@ PRESET_TARGETS = {
         "name": "Cyberpunk Runner (Kael)",
         "category": "cyberpunk",
         "image_path": str(ROOT / "media" / "projects" / "dancing-girl" / "b4-dance.png"),
+        "video_path": str(ROOT / "shorts" / "short-storyboard" / "scenes" / "scene_01.mp4"),
         "desc": "Futuristic techwear hero in neon rain reflections"
     }
 }
 
 
+def _detect_face_yunet(img: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
+    """Attempt face detection using the validated OpenCV YuNet ONNX detector."""
+    global _YUNET_DETECTOR
+    if not YUNET_MODEL_PATH.exists() or YUNET_MODEL_PATH.stat().st_size < 10000:
+        return None
+    h, w = img.shape[:2]
+    try:
+        if _YUNET_DETECTOR is None:
+            _YUNET_DETECTOR = cv2.FaceDetectorYN.create(str(YUNET_MODEL_PATH), "", (w, h), 0.55, 0.3, 5)
+        else:
+            _YUNET_DETECTOR.setInputSize((w, h))
+        _, faces = _YUNET_DETECTOR.detect(img)
+        if faces is not None and len(faces) > 0:
+            best = max(faces, key=lambda f: float(f[2]) * float(f[3]))
+            fx, fy, fw, fh = int(best[0]), int(best[1]), int(best[2]), int(best[3])
+            pad_x, pad_y = int(fw * 0.10), int(fh * 0.10)
+            x = max(0, fx - pad_x)
+            y = max(0, fy - pad_y)
+            bw = max(20, min(w - x, fw + 2 * pad_x))
+            bh = max(20, min(h - y, fh + 2 * pad_y))
+            return (x, y, bw, bh)
+    except Exception:
+        return None
+    return None
+
+
 def get_face_roi(img: np.ndarray) -> Tuple[int, int, int, int]:
     """
-    Detects face region using hybrid morphological skin-tone segmentation
-    with portrait golden-ratio fallback.
+    Detects face region using YuNet ONNX (when available) with hybrid
+    morphological skin-tone segmentation and portrait golden-ratio fallback.
     Returns (x, y, w, h).
     """
+    yunet_box = _detect_face_yunet(img)
+    if yunet_box is not None:
+        return yunet_box
+
     h, w = img.shape[:2]
     ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
     lower = np.array([0, 133, 77], dtype=np.uint8)

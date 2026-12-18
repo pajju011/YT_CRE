@@ -19,6 +19,11 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import probe_media, redact_secrets
+
 MUSIC_CATALOG_PATH = ROOT / "media" / "library" / "music" / "catalog.json"
 MUSIC_CLIPS_DIR = ROOT / "media" / "library" / "music" / "clips"
 
@@ -48,34 +53,17 @@ def get_available_music_beds():
 
 
 def get_audio_duration(file_path):
-    """Probes exact duration in seconds using ffprobe."""
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(file_path)
-    ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        return float(res.stdout.strip())
-    except Exception:
-        return 30.0
+    """Probes exact duration in seconds using ffprobe; raises RuntimeError on failure."""
+    info = probe_media(Path(file_path))
+    if not info.get("ok") or info.get("duration", 0.0) <= 0.0:
+        raise RuntimeError(info.get("error", f"Failed to probe audio duration for {file_path}"))
+    return float(info["duration"])
 
 
-def mix_voice_and_music(voice_wav, bed_id, out_audio_path, bed_gain_db=-12.0, duck_db=10.0, fade_sec=1.5):
+def mix_voice_and_music(voice_wav, bed_id, out_audio_path, bed_gain_db=-12.0, duck_db=10.0, fade_sec=1.5, target_duration=None):
     """
     Mixes voice audio with a ducked background music bed.
-    
-    Args:
-        voice_wav: Path to spoken voice track (WAV / MP3).
-        bed_id: Identifier of the music bed (e.g. 'lofi-warm', 'ambient-pad') or 'none'.
-        out_audio_path: Destination path for final master audio track.
-        bed_gain_db: Base volume level of music bed in dB (default: -12.0 dB).
-        duck_db: Additional attenuation applied to music when voice is active (default: 10.0 dB).
-        fade_sec: Duration in seconds for fade-in and fade-out.
-    
-    Returns:
-        Path to generated master audio file, or original voice_wav if bed is 'none'.
+    Raises RuntimeError if FFmpeg/FFprobe fails or requested music bed is missing.
     """
     voice_path = Path(voice_wav).resolve()
     out_path = Path(out_audio_path).resolve()
@@ -86,34 +74,28 @@ def mix_voice_and_music(voice_wav, bed_id, out_audio_path, bed_gain_db=-12.0, du
 
     if not bed_id or bed_id.lower() in ["none", "off", "disabled"]:
         print(f"[audio_ducker] Music bed set to '{bed_id}'. Passing voice audio through.")
-        # Simply convert/copy voice to destination
         cmd_copy = ["ffmpeg", "-y", "-i", str(voice_path), "-c:a", "pcm_s16le", "-ar", "24000", str(out_path)]
-        subprocess.run(cmd_copy, capture_output=True, check=True)
+        res = subprocess.run(cmd_copy, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if res.returncode != 0 or not out_path.exists():
+            raise RuntimeError(f"FFmpeg voice pass-through failed: {redact_secrets(res.stderr or res.stdout)}")
         return out_path
 
     # Resolve music bed file
     bed_file = MUSIC_CLIPS_DIR / f"{bed_id}.mp3"
     if not bed_file.exists():
-        # Check catalog for alternative filename
         beds = {b["id"]: b for b in get_available_music_beds()}
         if bed_id in beds and "file" in beds[bed_id]:
             bed_file = (ROOT / "media" / "library" / "music" / beds[bed_id]["file"]).resolve()
 
     if not bed_file.exists():
-        print(f"[audio_ducker] Warning: Music bed '{bed_id}' not found at {bed_file}. Using dry voice.")
-        cmd_copy = ["ffmpeg", "-y", "-i", str(voice_path), "-c:a", "pcm_s16le", "-ar", "24000", str(out_path)]
-        subprocess.run(cmd_copy, capture_output=True, check=True)
-        return out_path
+        raise FileNotFoundError(f"Requested music bed '{bed_id}' not found at {bed_file}")
 
     voice_dur = get_audio_duration(voice_path)
-    total_dur = voice_dur + 0.3  # Add slight tail padding
+    total_dur = max(float(target_duration) if target_duration else 0.0, voice_dur)
 
     ratio = max(2.5, duck_db / 3.0)
     fade_tail = max(0.0, total_dur - fade_sec)
 
-    # FFmpeg sidechain ducking filtergraph:
-    # 0:a = voice track
-    # 1:a = music bed (looped indefinitely)
     filter_complex = (
         f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,"
         f"highpass=f=100,volume={bed_gain_db:.2f}dB,atrim=0:{total_dur:.3f},asetpts=N/SR/TB,"
@@ -137,11 +119,10 @@ def mix_voice_and_music(voice_wav, bed_id, out_audio_path, bed_gain_db=-12.0, du
     ]
 
     print(f"[audio_ducker] Mixing music bed '{bed_id}' (gain={bed_gain_db}dB, duck={duck_db}dB) with voice ({voice_dur:.1f}s)...")
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        sys.stderr.write(f"[audio_ducker] FFmpeg mixing error:\n{res.stderr}\n")
-        # Fallback to copy
-        subprocess.run(["ffmpeg", "-y", "-i", str(voice_path), str(out_path)], capture_output=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0 or not out_path.exists():
+        err = redact_secrets(res.stderr or res.stdout or f"exit code {res.returncode}")
+        raise RuntimeError(f"FFmpeg music ducking failed: {err}")
 
     print(f"✓ Master ducked audio ready: {out_path}")
     return out_path

@@ -23,29 +23,35 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Import audio engine modules
+# Import audio engine & validation helpers
 try:
     from tools.audio_ducker import mix_voice_and_music
     from tools.auto_sound_designer import design_and_render_sfx
+    from tools.pipeline_utils import probe_media, redact_secrets, validate_media_file
 except ImportError:
     sys.path.insert(0, str(ROOT))
     from tools.audio_ducker import mix_voice_and_music
     from tools.auto_sound_designer import design_and_render_sfx
+    from tools.pipeline_utils import probe_media, redact_secrets, validate_media_file
+
+
+class CompositorError(RuntimeError):
+    """Structured error carrying failed pipeline stage and reason."""
+    def __init__(self, stage: str, message: str):
+        super().__init__(message)
+        self.stage = stage
+        self.message = message
 
 
 def get_media_duration(file_path):
-    """Returns duration in seconds using ffprobe."""
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(file_path)
-    ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        return float(res.stdout.strip())
-    except Exception:
-        return 30.0
+    """Returns verified duration in seconds using ffprobe, raising CompositorError on failure."""
+    info = probe_media(Path(file_path))
+    if not info.get("ok") or info.get("duration", 0.0) <= 0.0:
+        raise CompositorError(
+            info.get("stage", "ffprobe_validation"),
+            info.get("error", f"Failed to probe media duration: {file_path}"),
+        )
+    return float(info["duration"])
 
 
 def format_ass_time(seconds):
@@ -109,26 +115,42 @@ def prepare_master_audio(audio_in, beats_data, work_dir, music_bed="lofi-warm", 
     Masters the audio pass:
     Voice + Auto-SFX + Ducked Music Bed -> single clean 48kHz stereo WAV.
     If audio_in is None / 'none', generates a clean ambient track of target_duration seconds.
+    Checks every FFmpeg step strictly and never silently discards errors.
     """
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     audio_str = str(audio_in) if audio_in else ""
     audio_path = Path(audio_in).resolve() if (audio_in and audio_str.lower() != "none") else None
+    has_spoken_voice = False
 
-    if not audio_path or not audio_path.exists():
+    if not audio_path:
         total_dur = float(target_duration) if target_duration else 10.0
         silent_stem = work_dir / "temp_silent_stem.wav"
-        subprocess.run([
+        res_sil = subprocess.run([
             "ffmpeg", "-y", "-hide_banner",
             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
             "-t", f"{total_dur:.3f}", "-c:a", "pcm_s16le", str(silent_stem)
-        ], capture_output=True)
-        if not silent_stem.exists():
-            return None, total_dur
+        ], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if res_sil.returncode != 0 or not silent_stem.exists():
+            raise CompositorError(
+                "ffmpeg_compositing",
+                f"Failed to synthesize base silent audio stem: {redact_secrets(res_sil.stderr or res_sil.stdout)}",
+            )
         current_voice_stem = silent_stem
+        voice_dur = 0.0
     else:
-        voice_dur = get_media_duration(audio_path)
-        total_dur = float(target_duration) if target_duration else (voice_dur + 0.3)
+        if not audio_path.exists():
+            raise CompositorError("voice_generation", f"Expected voice audio file does not exist: {audio_path}")
+        voice_info = validate_media_file(audio_path, require_video=False, require_audio=True, min_duration=0.05, min_bytes=256)
+        if not voice_info.get("ok"):
+            raise CompositorError("voice_generation", f"Invalid voice audio track: {voice_info.get('error')}")
+        voice_dur = float(voice_info["duration"])
+        has_spoken_voice = True
+        # Never cut narration shorter than actual spoken audio
+        if target_duration:
+            total_dur = max(float(target_duration), voice_dur + 0.25)
+        else:
+            total_dur = voice_dur + 0.3
         current_voice_stem = audio_path
 
     # Step 1: Render and layer SFX bus if enabled
@@ -140,25 +162,31 @@ def prepare_master_audio(audio_in, beats_data, work_dir, music_bed="lofi-warm", 
             print(f"[video_compositor] Scoring auto-SFX bus for {len(beats_data)} beats...")
             design_and_render_sfx(beats_data, total_dur, sfx_bus_path)
 
-        if sfx_bus_path.exists():
-            voice_sfx_path = work_dir / "temp_voice_sfx.wav"
-            cmd_mix_sfx = [
-                "ffmpeg", "-y", "-hide_banner",
-                "-i", str(current_voice_stem),
-                "-i", str(sfx_bus_path),
-                "-filter_complex",
-                "[0:a]aformat=sample_rates=48000:channel_layouts=stereo[a0];"
-                "[1:a]aformat=sample_rates=48000:channel_layouts=stereo[a1];"
-                "[a0][a1]amix=inputs=2:normalize=0:dropout_transition=0[mix];"
-                "[mix]alimiter=level_in=1:level_out=1:limit=0.97[outa]",
-                "-map", "[outa]",
-                "-c:a", "pcm_s16le",
-                "-t", f"{total_dur:.3f}",
-                str(voice_sfx_path)
-            ]
-            res_sfx = subprocess.run(cmd_mix_sfx, capture_output=True, text=True)
-            if res_sfx.returncode == 0 and voice_sfx_path.exists():
-                current_voice_stem = voice_sfx_path
+        if not sfx_bus_path.exists():
+            raise CompositorError("audio_mixing", "Auto-SFX bus generation did not produce an audio file.")
+
+        voice_sfx_path = work_dir / "temp_voice_sfx.wav"
+        cmd_mix_sfx = [
+            "ffmpeg", "-y", "-hide_banner",
+            "-i", str(current_voice_stem),
+            "-i", str(sfx_bus_path),
+            "-filter_complex",
+            "[0:a]aformat=sample_rates=48000:channel_layouts=stereo[a0];"
+            "[1:a]aformat=sample_rates=48000:channel_layouts=stereo[a1];"
+            "[a0][a1]amix=inputs=2:normalize=0:dropout_transition=0[mix];"
+            "[mix]alimiter=level_in=1:level_out=1:limit=0.97[outa]",
+            "-map", "[outa]",
+            "-c:a", "pcm_s16le",
+            "-t", f"{total_dur:.3f}",
+            str(voice_sfx_path)
+        ]
+        res_sfx = subprocess.run(cmd_mix_sfx, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if res_sfx.returncode != 0 or not voice_sfx_path.exists():
+            raise CompositorError(
+                "ffmpeg_compositing",
+                f"FFmpeg SFX mixing failed: {redact_secrets(res_sfx.stderr or res_sfx.stdout)}",
+            )
+        current_voice_stem = voice_sfx_path
 
     # Step 2: Layer ducked background music bed if enabled
     if music_bed and str(music_bed).lower() not in ["none", "off", "disabled"]:
@@ -171,103 +199,204 @@ def prepare_master_audio(audio_in, beats_data, work_dir, music_bed="lofi-warm", 
                 master_audio_path,
                 bed_gain_db=-12.0,
                 duck_db=10.0,
-                fade_sec=1.5
+                fade_sec=1.5,
+                target_duration=total_dur,
             )
-            if master_audio_path.exists():
-                return master_audio_path, total_dur
         except Exception as e:
-            sys.stderr.write(f"[video_compositor] Music ducking error: {e}\n")
+            raise CompositorError("audio_mixing", f"Music ducking failed: {redact_secrets(str(e))}")
+        if not master_audio_path.exists():
+            raise CompositorError("audio_mixing", "Music ducking failed to create output WAV.")
+        return master_audio_path, total_dur, has_spoken_voice, voice_dur
 
-    return current_voice_stem, total_dur
+    return current_voice_stem, total_dur, has_spoken_voice, voice_dur
 
 
-def composite_short(video_in, audio_in, beats_data, out_path, music_bed="lofi-warm", sfx_enabled=True, sfx_in=None, captions_enabled=False, target_duration=None):
+def composite_short(
+    video_in,
+    audio_in,
+    beats_data,
+    out_path,
+    music_bed="lofi-warm",
+    sfx_enabled=True,
+    sfx_in=None,
+    captions_enabled=False,
+    target_duration=None,
+    allow_loop=False,
+    work_dir=None,
+):
     """
     Composites video + voice + ducked music + SFX into a 1080x1920 Short.
     Captions are only burned when captions_enabled is explicitly True.
+    Never automatically loops short clips unless allow_loop=True, never silently cuts narration,
+    and validates the final MP4 with FFprobe + FFmpeg decode checks.
+    Returns a dict: {"ok": bool, "stage": str, "error": str, ...}.
     """
     video_in = Path(video_in).resolve()
     out_path = Path(out_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    work_dir = out_path.parent
+    w_dir = Path(work_dir).resolve() if work_dir else out_path.parent
+    w_dir.mkdir(parents=True, exist_ok=True)
 
-    video_dur = get_media_duration(video_in)
+    # 0. Strict input video validation (catches corrupt/missing/truncated inputs early)
+    vin_check = validate_media_file(video_in, require_video=True, require_audio=False, min_duration=0.1, min_bytes=512, check_decode=True)
+    if not vin_check.get("ok"):
+        err = vin_check.get("error", "Invalid input video")
+        sys.stderr.write(f"[video_compositor] Input video validation failed: {err}\n")
+        return {"ok": False, "stage": vin_check.get("stage", "media_validation"), "error": err}
+
+    video_dur = float(vin_check["duration"])
     eff_target_dur = float(target_duration) if target_duration else None
 
     # 1. Master Audio Pass (Voice + SFX + Ducked Music)
-    master_audio, audio_dur = prepare_master_audio(
-        audio_in,
-        beats_data,
-        work_dir,
-        music_bed=music_bed,
-        sfx_enabled=sfx_enabled,
-        sfx_file=sfx_in,
-        target_duration=eff_target_dur
-    )
+    try:
+        master_audio, audio_dur, has_spoken_voice, voice_dur = prepare_master_audio(
+            audio_in,
+            beats_data,
+            w_dir,
+            music_bed=music_bed,
+            sfx_enabled=sfx_enabled,
+            sfx_file=sfx_in,
+            target_duration=eff_target_dur,
+        )
+    except CompositorError as ce:
+        sys.stderr.write(f"[video_compositor:{ce.stage}] {ce.message}\n")
+        return {"ok": False, "stage": ce.stage, "error": ce.message}
+    except Exception as e:
+        msg = redact_secrets(str(e))
+        sys.stderr.write(f"[video_compositor:audio_mixing] {msg}\n")
+        return {"ok": False, "stage": "audio_mixing", "error": msg}
 
-    out_dur = eff_target_dur if eff_target_dur else audio_dur
+    # Never cut narration; honor target_duration when voice fits inside it
+    out_dur = max(eff_target_dur or 0.0, audio_dur, (voice_dur + 0.25) if has_spoken_voice else 0.0)
+    if out_dur <= 0.0:
+        out_dur = video_dur
 
-    # 2. Subtitles pass (optional, disabled by default)
+    # 2. Enforce footage sufficiency unless user explicitly enabled allow_loop
+    tolerance = 0.5
+    if not allow_loop and video_dur < (out_dur - tolerance):
+        if has_spoken_voice and voice_dur > video_dur + 0.25:
+            msg = (
+                f"Insufficient footage for narration: voiceover is {voice_dur:.2f}s "
+                f"(target {out_dur:.2f}s), but generated video is only {video_dur:.2f}s."
+            )
+        else:
+            msg = (
+                f"Insufficient footage: requested {out_dur:.2f}s video, "
+                f"but generated video is only {video_dur:.2f}s."
+            )
+        sys.stderr.write(f"[video_compositor:insufficient_footage] {msg}\n")
+        return {"ok": False, "stage": "insufficient_footage", "error": msg}
+
+    # 3. Optional Subtitles pass
     if captions_enabled and beats_data:
-        ass_path = work_dir / "temp_captions.ass"
-        generate_ass_subtitles(beats_data, ass_path)
-        ass_escaped = str(ass_path).replace("\\", "/").replace(":", "\\:")
-        filter_graph = f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,subtitles='{ass_escaped}'[v]"
+        try:
+            ass_path = w_dir / "temp_captions.ass"
+            generate_ass_subtitles(beats_data, ass_path)
+            if not ass_path.exists() or ass_path.stat().st_size == 0:
+                raise RuntimeError("Generated ASS subtitle file is empty.")
+            ass_escaped = str(ass_path).replace("\\", "/").replace(":", "\\:")
+            filter_graph = f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,subtitles='{ass_escaped}'[v]"
+        except Exception as e:
+            msg = f"Caption generation failed: {redact_secrets(str(e))}"
+            sys.stderr.write(f"[video_compositor:caption_generation] {msg}\n")
+            return {"ok": False, "stage": "caption_generation", "error": msg}
     else:
         filter_graph = "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[v]"
 
     cmd = ["ffmpeg", "-y", "-hide_banner"]
 
-    # Loop video only if shorter than target output duration
-    if video_dur < (out_dur - 0.15):
+    # Loop ONLY when explicitly authorized by allow_loop=True
+    if allow_loop and video_dur < (out_dur - 0.15):
         cmd.extend(["-stream_loop", "-1"])
 
     cmd.extend(["-i", str(video_in)])
 
-    # Add master audio input
+    has_expected_audio = False
     if master_audio and master_audio.exists():
         cmd.extend(["-i", str(master_audio)])
         audio_map = "1:a"
-    else:
+        has_expected_audio = True
+    elif vin_check.get("has_audio"):
         audio_map = "0:a"
+        has_expected_audio = True
+    else:
+        # No audio bed, SFX, or voice requested -> add explicit silent track for universal MP4 playback
+        audio_map = None
 
     cmd.extend([
         "-filter_complex", filter_graph,
         "-map", "[v]",
-        "-map", audio_map,
+    ])
+    if audio_map:
+        cmd.extend(["-map", audio_map])
+
+    cmd.extend([
         "-c:v", "libx264",
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
         "-preset", "fast",
         "-crf", "20",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-t", f"{out_dur:.3f}",
-        str(out_path)
     ])
+    if audio_map:
+        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+    else:
+        cmd.append("-an")
+
+    cmd.extend(["-t", f"{out_dur:.3f}", str(out_path)])
 
     print(f"Compositing short: {out_path}...")
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode == 0 and out_path.exists():
-        print(f"✓ Final Short ready: {out_path}")
-        return True
-    else:
-        print(f"FFmpeg compositing error:\n{res.stderr}")
-        return False
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0 or not out_path.exists():
+        err = redact_secrets(res.stderr or res.stdout or f"FFmpeg exited with code {res.returncode}")
+        sys.stderr.write(f"FFmpeg compositing error:\n{err}\n")
+        return {"ok": False, "stage": "ffmpeg_compositing", "error": f"FFmpeg compositing failed: {err}"}
+
+    # 4. Strict output validation (existence, size, video stream, required audio stream, duration, playability)
+    min_expected = max(0.2, min(out_dur, video_dur if not allow_loop else out_dur) - 0.6)
+    vout_check = validate_media_file(
+        out_path,
+        require_video=True,
+        require_audio=has_expected_audio,
+        min_duration=min_expected,
+        min_bytes=2048,
+        check_decode=True,
+    )
+    if not vout_check.get("ok"):
+        err = vout_check.get("error", "Composited MP4 validation failed")
+        sys.stderr.write(f"[video_compositor] Output validation failed: {err}\n")
+        return {"ok": False, "stage": vout_check.get("stage", "media_validation"), "error": err}
+
+    if has_spoken_voice and vout_check["duration"] < (voice_dur - 0.25):
+        err = f"Composited duration ({vout_check['duration']:.2f}s) cut narration ({voice_dur:.2f}s)."
+        sys.stderr.write(f"[video_compositor:narration_truncated] {err}\n")
+        return {"ok": False, "stage": "narration_sync", "error": err}
+
+    print(f"✓ Final Short ready: {out_path} ({vout_check['duration']:.2f}s, {vout_check['width']}x{vout_check['height']})")
+    return {
+        "ok": True,
+        "output_path": str(out_path),
+        "duration": vout_check["duration"],
+        "width": vout_check["width"],
+        "height": vout_check["height"],
+        "has_audio": vout_check["has_audio"],
+        "size": vout_check["size"],
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description="Universal Video Compositor")
     parser.add_argument("--video", required=True, help="Input video MP4")
-    parser.add_argument("--audio", required=True, help="Voiceover audio WAV/MP3")
+    parser.add_argument("--audio", required=True, help="Voiceover audio WAV/MP3 or 'none'")
     parser.add_argument("--beats", required=True, help="beats.json or text script")
     parser.add_argument("--out", required=True, help="Output MP4")
+    parser.add_argument("--work-dir", default=None, help="Temporary working directory for stems/subtitles")
     parser.add_argument("--music", default="lofi-warm", help="Background music bed (e.g. lofi-warm, ambient-pad, none)")
     parser.add_argument("--sfx", action="store_true", default=True, help="Enable auto sound effects")
     parser.add_argument("--no-sfx", dest="sfx", action="store_false", help="Disable auto sound effects")
     parser.add_argument("--sfx-file", help="Optional pre-rendered SFX audio track")
     parser.add_argument("--captions", dest="captions", action="store_true", default=False, help="Burn kinetic captions into the video (disabled by default)")
     parser.add_argument("--no-captions", dest="captions", action="store_false", help="Do not burn captions (default)")
+    parser.add_argument("--allow-loop", action="store_true", default=False, help="Explicitly allow looping short video clips")
     parser.add_argument("--duration", type=float, default=None, help="Explicit output duration in seconds")
     args = parser.parse_args()
 
@@ -278,10 +407,12 @@ def main():
             with open(p_beats, encoding="utf-8") as f:
                 b_json = json.load(f)
                 beats_data = b_json.get("scenes") or b_json.get("vo") or []
-        except Exception:
-            pass
+        except Exception as e:
+            sys.stderr.write(f"[video_compositor] Failed to parse beats file {p_beats}: {e}\n")
+            if args.captions:
+                sys.exit(1)
 
-    success = composite_short(
+    res = composite_short(
         args.video,
         args.audio,
         beats_data,
@@ -290,9 +421,12 @@ def main():
         sfx_enabled=args.sfx,
         sfx_in=args.sfx_file,
         captions_enabled=args.captions,
-        target_duration=args.duration
+        target_duration=args.duration,
+        allow_loop=args.allow_loop,
+        work_dir=args.work_dir,
     )
-    if not success:
+    if not res.get("ok"):
+        sys.stderr.write(json.dumps(res) + "\n")
         sys.exit(1)
 
 

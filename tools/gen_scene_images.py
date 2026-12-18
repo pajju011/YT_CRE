@@ -16,16 +16,25 @@ import urllib.request
 import urllib.error
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import redact_secrets, validate_image_file
+
+LAST_IMAGE_ERROR = ""
+
 
 def generate_scene_image(prompt: str, out_path: Path, seed: int = 42, width: int = 512, height: int = 910) -> bool:
     """
-    Downloads an AI image generated from prompt using the free Sana model.
-    512x910 is exactly 9:16 vertical and is 100% free with 0 API keys.
+    Downloads an AI image generated from prompt using Pollinations AI.
+    Never substitutes a blank black canvas on failure; sets LAST_IMAGE_ERROR instead.
     """
+    global LAST_IMAGE_ERROR
+    LAST_IMAGE_ERROR = ""
     out_path = Path(out_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".tmp_{out_path.name}")
 
-    # Clean & URL encode prompt
     clean_prompt = prompt.strip().replace("\n", " ")
     encoded_prompt = urllib.parse.quote(clean_prompt)
     url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&model=sana&nologo=true&seed={seed}"
@@ -37,63 +46,51 @@ def generate_scene_image(prompt: str, out_path: Path, seed: int = 42, width: int
         }
     )
 
+    last_err = "Unknown image generation error"
     max_retries = 3
     for attempt in range(1, max_retries + 1):
         try:
             print(f"Generating scene image (attempt {attempt}/{max_retries})...")
             with urllib.request.urlopen(req, timeout=45) as resp:
                 data = resp.read()
-                if len(data) > 1000:
-                    with open(out_path, "wb") as f:
-                        f.write(data)
+                tmp_path.write_bytes(data)
+                check = validate_image_file(tmp_path)
+                if check.get("ok"):
+                    tmp_path.replace(out_path)
                     print(f"✓ Scene image saved: {out_path} ({len(data)} bytes)")
                     return True
-                else:
-                    print(f"Warning: Response data too small ({len(data)} bytes).")
+                last_err = check.get("error", "Invalid image data returned")
+                tmp_path.unlink(missing_ok=True)
         except urllib.error.HTTPError as e:
+            last_err = f"HTTP {e.code} {e.reason}"
             print(f"[HTTP Error {e.code}] {e.reason}")
             if e.code == 402:
-                # Retry with default model without model parameter if Sana encounters issues
                 fallback_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width={width}&height={height}&nologo=true&seed={seed}"
                 try:
                     req_fb = urllib.request.Request(fallback_url, headers=req.headers)
                     with urllib.request.urlopen(req_fb, timeout=45) as resp_fb:
                         data = resp_fb.read()
-                        if len(data) > 1000:
-                            with open(out_path, "wb") as f:
-                                f.write(data)
+                        tmp_path.write_bytes(data)
+                        check = validate_image_file(tmp_path)
+                        if check.get("ok"):
+                            tmp_path.replace(out_path)
                             print(f"✓ Fallback scene image saved: {out_path}")
                             return True
+                        last_err = check.get("error", "Invalid fallback image data")
+                        tmp_path.unlink(missing_ok=True)
                 except Exception as fb_err:
-                    print(f"[Fallback error] {fb_err}")
+                    last_err = redact_secrets(str(fb_err))
+                    print(f"[Fallback error] {last_err}")
             time.sleep(2)
         except Exception as e:
-            print(f"[Network error] {e}")
+            last_err = redact_secrets(str(e))
+            print(f"[Network error] {last_err}")
             time.sleep(2)
 
-    # If all remote attempts fail, generate a stylish programmatic gradient card fallback
-    print("Remote image generation unavailable. Creating high-res styled scene canvas fallback...")
-    return create_canvas_fallback(clean_prompt, out_path, width, height)
-
-def create_canvas_fallback(prompt: str, out_path: Path, width: int = 720, height: int = 1280) -> bool:
-    """
-    Creates an offline 9:16 high-contrast vertical canvas using FFmpeg lavfi.
-    """
-    try:
-        import subprocess
-        # Create a stylish dark radial gradient with subtle color vignette
-        cmd = [
-            "ffmpeg", "-y",
-            "-f", "lavfi",
-            "-i", f"color=c=0x0d1117:s={width}x{height}:d=1",
-            "-vframes", "1",
-            str(out_path)
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        return res.returncode == 0 and out_path.exists()
-    except Exception as e:
-        print(f"[Canvas fallback error] {e}")
-        return False
+    tmp_path.unlink(missing_ok=True)
+    LAST_IMAGE_ERROR = f"Image generation failed after {max_retries} attempts: {last_err}"
+    sys.stderr.write(f"[image_generation] {LAST_IMAGE_ERROR}\n")
+    return False
 
 def main():
     parser = argparse.ArgumentParser(description="Free AI Scene Image Generator")

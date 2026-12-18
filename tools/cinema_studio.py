@@ -387,12 +387,19 @@ def render_cinema_motion_clip(
     ]
 
     print(f"[cinema_studio] Rendering camera move '{move_info['name']}' ({duration:.1f}s)...")
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode == 0 and out_clip_path.exists():
-        print(f"✓ Cinema camera clip ready: {out_clip_path.name}")
-        return True
+        from tools.pipeline_utils import validate_media_file
+        vcheck = validate_media_file(out_clip_path, require_video=True, require_audio=False, min_duration=max(0.2, duration * 0.5))
+        if vcheck.get("ok"):
+            print(f"✓ Cinema camera clip ready: {out_clip_path.name}")
+            return True
+        sys.stderr.write(f"[cinema_studio] Invalid output clip: {vcheck.get('error')}\n")
+        return False
     else:
-        print(f"[cinema_studio] FFmpeg camera motion error:\n{res.stderr}")
+        from tools.pipeline_utils import redact_secrets
+        err = redact_secrets(res.stderr or res.stdout or "Unknown FFmpeg error")
+        sys.stderr.write(f"[cinema_studio] FFmpeg camera motion error:\n{err}\n")
         return False
 
 
@@ -407,10 +414,13 @@ def generate_cinema_short(
     lighting: str = "cinematic",
     palette: str = "teal_orange",
     voice_text: Optional[str] = None,
-    music_bed: str = "cinematic-min"
+    music_bed: str = "cinematic-min",
+    duration: float = 6.0,
+    seed: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Generates a complete Cinema Studio short video end-to-end.
+    Fails loudly if image generation or FFmpeg rendering fails (never substitutes unrelated defaults).
     """
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -422,26 +432,43 @@ def generate_cinema_short(
         camera_move=camera_move
     )
 
-    # 2. Generate Still Frame 0 using Free Pollinations NVIDIA Sana (512x910 true 9:16)
-    from tools.gen_scene_images import generate_scene_image
+    # 2. Generate Frame 0 still (fail loudly on error — never substitute dancing-girl or blank canvas)
+    import tools.gen_scene_images as gsi
+    from tools.pipeline_utils import validate_image_file
     frame0_path = output_dir / "cinema_frame0.jpg"
+    use_seed = int(seed) if seed is not None else 42
     print(f"[cinema_studio] Generating Frame 0 still: {prompts['still_prompt'][:80]}...")
-    img_ok = generate_scene_image(prompts["still_prompt"], frame0_path, seed=42)
+    img_ok = gsi.generate_scene_image(prompts["still_prompt"], frame0_path, seed=use_seed)
 
     if not img_ok or not frame0_path.exists():
-        # Fallback to local reference
-        ref_path = ROOT / "media" / "projects" / "dancing-girl" / "b1-dance.png"
-        if ref_path.exists():
-            import shutil
-            shutil.copyfile(ref_path, frame0_path)
+        reason = gsi.LAST_IMAGE_ERROR or "Remote image provider failed to return a valid Frame 0 still."
+        return {
+            "ok": False,
+            "stage": "image_generation",
+            "error": f"Cinema Studio failed during image_generation: {reason}",
+        }
+
+    img_valid = validate_image_file(frame0_path)
+    if not img_valid.get("ok"):
+        return {
+            "ok": False,
+            "stage": "image_generation",
+            "error": f"Cinema Studio generated invalid still image: {img_valid.get('error')}",
+        }
 
     # 3. Render Camera Motion Dynamics
     cinema_raw_mp4 = output_dir / "cinema_raw.mp4"
-    render_cinema_motion_clip(
+    render_ok = render_cinema_motion_clip(
         frame0_path, cinema_raw_mp4,
         camera_move=camera_move,
-        duration=6.0
+        duration=float(duration),
     )
+    if not render_ok or not cinema_raw_mp4.exists():
+        return {
+            "ok": False,
+            "stage": "ffmpeg_compositing",
+            "error": "Cinema Studio failed during FFmpeg camera motion rendering.",
+        }
 
     return {
         "ok": True,

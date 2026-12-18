@@ -1,4 +1,7 @@
+import atexit
 import base64
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
 import http.server
 import json
 import mimetypes
@@ -7,54 +10,63 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import (
+    load_env_dict,
+    redact_secrets,
+    run_subprocess_safe,
+    save_env_dict,
+    validate_image_file,
+    validate_media_file,
+)
+
 PORT = 5000
 STUDIO_PROCESS = None
 
-def load_env_dict():
-    env = {}
-    p = ROOT / ".env"
-    if p.exists():
-        with open(p, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    env[k.strip()] = v.strip().strip('"').strip("'")
-    return {**env, **os.environ}
+JOBS = {}
+JOBS_LOCK = threading.Lock()
 
-def save_env_dict(updates):
-    p = ROOT / ".env"
-    lines = []
-    existing_keys = set()
-    if p.exists():
-        with open(p, encoding="utf-8") as f:
-            lines = f.readlines()
-    
-    new_lines = []
-    for line in lines:
-        sline = line.strip()
-        if sline and not sline.startswith("#") and "=" in sline:
-            k, _ = sline.split("=", 1)
-            k = k.strip()
-            existing_keys.add(k)
-            if k in updates and updates[k] is not None:
-                new_lines.append(f"{k}={updates[k]}\n")
-            else:
-                new_lines.append(line)
-        else:
-            new_lines.append(line)
-            
-    for k, v in updates.items():
-        if k not in existing_keys and v is not None:
-            new_lines.append(f"{k}={v}\n")
-            
-    with open(p, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
+
+def _get_python_exe() -> str:
+    venv_py = ROOT / ".venv-kokoro" / "Scripts" / "python.exe"
+    return str(venv_py) if venv_py.exists() else sys.executable
+
+
+def _resolve_safe_path(user_path: str) -> Path:
+    p = Path(str(user_path).lstrip("/"))
+    resolved = (p if p.is_absolute() else (ROOT / p)).resolve()
+    try:
+        resolved.relative_to(ROOT.resolve())
+    except ValueError:
+        raise ValueError(f"Path outside workspace is not allowed: {user_path}")
+    return resolved
+
+
+def set_job_status(job_id: str, **fields):
+    with JOBS_LOCK:
+        cur = JOBS.setdefault(job_id, {"jobId": job_id, "status": "queued", "stageIndex": 1, "stage": "queued", "statusText": "Queued...", "indeterminate": True})
+        cur.update(fields)
+        cur["updatedAt"] = time.time()
+
+
+def append_job_log(log_path: Path, message: str):
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        clean = redact_secrets(message)
+        with open(log_path, "a", encoding="utf-8", errors="replace") as f:
+            f.write(f"[{ts}] {clean}\n")
+    except Exception:
+        pass
 
 class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
 
@@ -94,6 +106,9 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/project":
             proj_id = query.get("id", [""])[0]
             self.handle_get_project(proj_id)
+        elif path == "/api/job-status":
+            job_id = query.get("id", [""])[0]
+            self.handle_get_job_status(job_id)
         elif path == "/api/config":
             self.handle_get_config()
         elif path == "/api/voices":
@@ -126,6 +141,10 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         path = parsed.path
 
         try:
+            if path == "/api/upload-video" and "multipart/form-data" in (self.headers.get("Content-Type") or "").lower():
+                self.handle_upload_video_multipart()
+                return
+
             body = self.parse_body()
             if path == "/api/save-beats":
                 self.handle_save_beats(body)
@@ -161,8 +180,19 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.handle_test_cloud(body)
             else:
                 self.send_error(404, "Unknown API endpoint")
+        except json.JSONDecodeError as e:
+            self.send_json({"ok": False, "stage": "request_parse", "error": f"Invalid JSON request body: {e}"}, status=400)
         except Exception as e:
-            self.send_json({"ok": False, "error": str(e)}, status=500)
+            self.send_json({"ok": False, "stage": "server_error", "error": redact_secrets(str(e))}, status=500)
+
+    def handle_get_job_status(self, job_id):
+        if not job_id:
+            return self.send_json({"ok": False, "error": "Missing job id"}, status=400)
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if not job:
+                return self.send_json({"ok": False, "error": "Job not found"}, status=404)
+            return self.send_json({"ok": True, **job})
 
     # -------------------------------------------------------------------------
     # CONFIG & UPLOAD HANDLERS
@@ -194,13 +224,33 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         })
 
     def handle_save_config(self, body):
+        url_keys = {"COLAB_VIDEO_ENDPOINT", "HUNYUAN_ENDPOINT", "FREEVIDEO_ENDPOINT", "LONGCAT_ENDPOINT", "TALKING_HEAD_ENDPOINT"}
+        cred_keys = {"FAL_KEY", "REPLICATE_API_TOKEN", "MAITOKEN_API_KEY", "COMFY_API_KEY"}
+        all_keys = url_keys | cred_keys
         updates = {}
-        for key in ["COLAB_VIDEO_ENDPOINT", "HUNYUAN_ENDPOINT", "FREEVIDEO_ENDPOINT", "LONGCAT_ENDPOINT", "FAL_KEY", "REPLICATE_API_TOKEN", "MAITOKEN_API_KEY", "COMFY_API_KEY"]:
-            if key in body and body[key] != "":
-                updates[key] = body[key]
-        if updates:
-            save_env_dict(updates)
-        self.send_json({"ok": True, "message": "Settings updated successfully."})
+        clear_keys = set()
+
+        for k in (body.get("clearKeys") or []):
+            if k in all_keys:
+                clear_keys.add(k)
+
+        for key in url_keys:
+            if key in body:
+                val = str(body[key] or "").strip()
+                if val == "":
+                    clear_keys.add(key)
+                else:
+                    updates[key] = val
+
+        for key in cred_keys:
+            if key in body:
+                val = str(body[key] or "").strip()
+                if val != "":
+                    updates[key] = val
+
+        if updates or clear_keys:
+            save_env_dict(updates, clear_keys=clear_keys)
+        self.send_json({"ok": True, "cleared": sorted(clear_keys), "message": "Settings updated successfully."})
 
     def handle_test_cloud(self, body):
         url = body.get("url", "").strip().rstrip("/")
@@ -210,9 +260,17 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             req = urllib.request.Request(url, headers={"User-Agent": "VideoAI/1.0"})
             with urllib.request.urlopen(req, timeout=8) as resp:
                 code = resp.status
-                return self.send_json({"ok": True, "message": f"Successfully connected to Cloud GPU! (Status: {code})"})
+                raw = resp.read(4096).decode("utf-8", errors="replace")
+                try:
+                    payload = json.loads(raw)
+                    engine = payload.get("engine") or payload.get("status") or "Online"
+                    return self.send_json({"ok": True, "message": f"Connected to Cloud GPU ({engine}, HTTP {code})"})
+                except Exception:
+                    if "<html" in raw.lower():
+                        return self.send_json({"ok": False, "error": f"Endpoint returned HTML (likely ComfyUI/web page, HTTP {code}), not VideoAI FastAPI (/api/generate)."})
+                    return self.send_json({"ok": True, "message": f"Successfully connected to Cloud GPU! (Status: {code})"})
         except Exception as e:
-            return self.send_json({"ok": False, "error": f"Failed to reach Cloud GPU: {e}"})
+            return self.send_json({"ok": False, "error": f"Failed to reach Cloud GPU: {redact_secrets(str(e))}"})
 
     def handle_get_voices(self):
         try:
@@ -326,30 +384,54 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
     def handle_faceswap_image(self, body):
         try:
             from tools import face_swap_engine
-            source_path = body.get("sourceImage")
+        except ImportError as e:
+            return self.send_json({
+                "ok": False,
+                "stage": "missing_dependency",
+                "error": f"Missing required computer-vision dependency for Face Swap: {e}. Install opencv-python and pillow in .venv-kokoro.",
+            }, status=500)
+
+        try:
+            source_path_raw = body.get("sourceImage")
+            source_preset = body.get("sourcePreset")
             target_preset = body.get("targetPreset", "dancing_girl")
-            target_path = body.get("targetImage")
-            color_correct = body.get("colorCorrect", True)
+            target_path_raw = body.get("targetImage")
+            color_correct = bool(body.get("colorCorrect", True))
 
-            if not source_path:
-                source_path = str(ROOT / "media" / "projects" / "dancing-girl" / "b2-dance.png")
+            if source_path_raw:
+                source_path = _resolve_safe_path(source_path_raw)
+            elif source_preset and source_preset in face_swap_engine.PRESET_TARGETS:
+                source_path = Path(face_swap_engine.PRESET_TARGETS[source_preset]["image_path"]).resolve()
             else:
-                source_path = str((ROOT / source_path.lstrip("/")).resolve())
+                return self.send_json({
+                    "ok": False,
+                    "stage": "input_validation",
+                    "error": "Source face image is required. Please upload a source photo first.",
+                }, status=400)
 
-            if not target_path or not Path(target_path).exists():
-                preset_info = face_swap_engine.PRESET_TARGETS.get(target_preset, face_swap_engine.PRESET_TARGETS["dancing_girl"])
-                target_path = preset_info["image_path"]
+            src_check = validate_image_file(source_path)
+            if not src_check.get("ok"):
+                return self.send_json({"ok": False, "stage": "input_validation", "error": f"Invalid source face image: {src_check.get('error')}"}, status=400)
 
-            target_path = str((ROOT / target_path.lstrip("/")).resolve()) if not Path(target_path).is_absolute() else str(target_path)
+            if target_path_raw:
+                target_path = _resolve_safe_path(target_path_raw)
+            else:
+                if target_preset not in face_swap_engine.PRESET_TARGETS:
+                    return self.send_json({"ok": False, "stage": "input_validation", "error": f"Unknown target preset '{target_preset}'."}, status=400)
+                target_path = Path(face_swap_engine.PRESET_TARGETS[target_preset]["image_path"]).resolve()
+
+            tgt_check = validate_image_file(target_path)
+            if not tgt_check.get("ok"):
+                return self.send_json({"ok": False, "stage": "input_validation", "error": f"Invalid target image ({target_path}): {tgt_check.get('error')}"}, status=400)
 
             out_dir = ROOT / "shorts" / "faceswap-results"
             out_dir.mkdir(parents=True, exist_ok=True)
-            timestamp = int(time.time())
-            out_file = out_dir / f"swap_{timestamp}.jpg"
+            timestamp = int(time.time() * 1000)
+            out_file = out_dir / f"swap_{timestamp}_{uuid.uuid4().hex[:6]}.jpg"
 
             res = face_swap_engine.swap_face_cv(
-                Path(source_path),
-                Path(target_path),
+                source_path,
+                target_path,
                 out_file,
                 color_correct=color_correct
             )
@@ -357,37 +439,70 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 url = "/" + str(out_file.relative_to(ROOT)).replace("\\", "/")
                 self.send_json({"ok": True, "url": url, "details": res})
             else:
-                self.send_json(res, status=400)
+                self.send_json({"ok": False, "stage": "faceswap_image", **res}, status=400)
+        except ValueError as e:
+            self.send_json({"ok": False, "stage": "input_validation", "error": str(e)}, status=400)
         except Exception as e:
-            self.send_json({"ok": False, "error": str(e)}, status=500)
+            self.send_json({"ok": False, "stage": "faceswap_image", "error": redact_secrets(str(e))}, status=500)
 
     def handle_faceswap_video(self, body):
         try:
             from tools import video_face_swapper, face_swap_engine
-            source_path = body.get("sourceImage")
+        except ImportError as e:
+            return self.send_json({
+                "ok": False,
+                "stage": "missing_dependency",
+                "error": f"Missing required computer-vision dependency for Video Face Swap: {e}. Install opencv-python and pillow in .venv-kokoro.",
+            }, status=500)
+
+        try:
+            source_path_raw = body.get("sourceImage")
+            source_preset = body.get("sourcePreset")
             target_preset = body.get("targetPreset", "dancing_girl")
-            target_path = body.get("targetVideo")
+            target_path_raw = body.get("targetVideo")
             duration = body.get("duration", 4.0)
 
-            if not source_path:
-                source_path = str(ROOT / "media" / "projects" / "dancing-girl" / "b2-dance.png")
+            if source_path_raw:
+                source_path = _resolve_safe_path(source_path_raw)
+            elif source_preset and source_preset in face_swap_engine.PRESET_TARGETS:
+                source_path = Path(face_swap_engine.PRESET_TARGETS[source_preset]["image_path"]).resolve()
             else:
-                source_path = str((ROOT / source_path.lstrip("/")).resolve())
+                return self.send_json({
+                    "ok": False,
+                    "stage": "input_validation",
+                    "error": "Source face image is required. Please upload a source photo first.",
+                }, status=400)
 
-            if not target_path or not Path(target_path).exists():
-                preset_info = face_swap_engine.PRESET_TARGETS.get(target_preset, face_swap_engine.PRESET_TARGETS["dancing_girl"])
-                target_path = preset_info.get("video_path") or str(ROOT / "shorts" / "short-storyboard" / "scenes" / "scene_01.mp4")
+            src_check = validate_image_file(source_path)
+            if not src_check.get("ok"):
+                return self.send_json({"ok": False, "stage": "input_validation", "error": f"Invalid source face image: {src_check.get('error')}"}, status=400)
 
-            target_path = str((ROOT / target_path.lstrip("/")).resolve()) if not Path(target_path).is_absolute() else str(target_path)
+            if target_path_raw:
+                target_path = _resolve_safe_path(target_path_raw)
+            else:
+                if target_preset not in face_swap_engine.PRESET_TARGETS:
+                    return self.send_json({"ok": False, "stage": "input_validation", "error": f"Unknown target preset '{target_preset}'."}, status=400)
+                vpath_str = face_swap_engine.PRESET_TARGETS[target_preset].get("video_path")
+                if not vpath_str:
+                    return self.send_json({"ok": False, "stage": "input_validation", "error": f"Preset '{target_preset}' has no target video configured."}, status=400)
+                target_path = Path(vpath_str).resolve()
+
+            tgt_check = validate_media_file(target_path, require_video=True, require_audio=False, check_decode=False)
+            if not tgt_check.get("ok"):
+                return self.send_json({
+                    "ok": False,
+                    "stage": "input_validation",
+                    "error": f"Invalid face swap target video ({target_path.name}): {tgt_check.get('error')}",
+                }, status=400)
 
             out_dir = ROOT / "shorts" / "faceswap-results"
             out_dir.mkdir(parents=True, exist_ok=True)
-            timestamp = int(time.time())
-            out_file = out_dir / f"swap_video_{timestamp}.mp4"
+            timestamp = int(time.time() * 1000)
+            out_file = out_dir / f"swap_video_{timestamp}_{uuid.uuid4().hex[:6]}.mp4"
 
             res = video_face_swapper.swap_face_in_video(
-                Path(source_path),
-                Path(target_path),
+                source_path,
+                target_path,
                 out_file,
                 max_duration=float(duration) if duration else None
             )
@@ -395,9 +510,11 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 url = "/" + str(out_file.relative_to(ROOT)).replace("\\", "/")
                 self.send_json({"ok": True, "url": url, "details": res})
             else:
-                self.send_json(res, status=400)
+                self.send_json({"ok": False, "stage": "faceswap_video", **res}, status=400)
+        except ValueError as e:
+            self.send_json({"ok": False, "stage": "input_validation", "error": str(e)}, status=400)
         except Exception as e:
-            self.send_json({"ok": False, "error": str(e)}, status=500)
+            self.send_json({"ok": False, "stage": "faceswap_video", "error": redact_secrets(str(e))}, status=500)
 
     def handle_storyboard_decompose(self, body):
         try:
@@ -410,24 +527,17 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             scenes = decompose_story(prompt, p_info["name"], scenes_count)
             self.send_json({"ok": True, "scenes": scenes, "persona": p_info})
         except Exception as e:
-            self.send_json({"ok": False, "error": str(e)}, status=500)
+            self.send_json({"ok": False, "error": redact_secrets(str(e))}, status=500)
 
-    def handle_upload_video(self, body):
-        filename = body.get("filename", "uploaded_clip.mp4")
-        base64_data = body.get("data", "")
-        if "," in base64_data:
-            base64_data = base64_data.split(",", 1)[1]
-
-        safe_name = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', filename)
-        ts = int(time.time())
-        dest_name = f"{ts}_{safe_name}"
+    def _save_uploaded_bytes(self, filename: str, raw_bytes: bytes):
+        if not raw_bytes:
+            return self.send_json({"ok": False, "stage": "upload", "error": "Uploaded file is empty."}, status=400)
+        safe_name = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', Path(filename).name) or "upload.bin"
+        ts = int(time.time() * 1000)
+        dest_name = f"{ts}_{uuid.uuid4().hex[:6]}_{safe_name}"
         dest_path = ROOT / "media" / "uploads" / dest_name
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-
-        raw_bytes = base64.b64decode(base64_data)
-        with open(dest_path, "wb") as f:
-            f.write(raw_bytes)
-
+        dest_path.write_bytes(raw_bytes)
         rel_url = f"/media/uploads/{dest_name}"
         self.send_json({
             "ok": True,
@@ -436,12 +546,43 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             "path": str(dest_path.relative_to(ROOT)).replace("\\", "/")
         })
 
+    def handle_upload_video_multipart(self):
+        content_length = int(self.headers.get("Content-Length", 0))
+        if content_length <= 0:
+            return self.send_json({"ok": False, "stage": "upload", "error": "Empty upload body."}, status=400)
+        raw_body = self.rfile.read(content_length)
+        ct_header = self.headers.get("Content-Type", "")
+        msg_bytes = f"Content-Type: {ct_header}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_body
+        msg = BytesParser(policy=email_default_policy).parsebytes(msg_bytes)
+        if not msg.is_multipart():
+            return self.send_json({"ok": False, "stage": "upload", "error": "Expected multipart/form-data payload."}, status=400)
+        for part in msg.iter_parts():
+            disp = part.get("Content-Disposition", "")
+            if "filename=" in disp or part.get_filename():
+                fname = part.get_filename() or "uploaded_file.bin"
+                payload = part.get_payload(decode=True) or b""
+                return self._save_uploaded_bytes(fname, payload)
+        return self.send_json({"ok": False, "stage": "upload", "error": "No file field found in multipart upload."}, status=400)
+
+    def handle_upload_video(self, body):
+        filename = body.get("filename", "uploaded_clip.mp4")
+        base64_data = body.get("data", "")
+        if not base64_data:
+            return self.send_json({"ok": False, "stage": "upload", "error": "Missing base64 'data' payload."}, status=400)
+        if "," in base64_data:
+            base64_data = base64_data.split(",", 1)[1]
+        raw_bytes = base64.b64decode(base64_data)
+        return self._save_uploaded_bytes(filename, raw_bytes)
+
     # -------------------------------------------------------------------------
     # API HANDLERS
     # -------------------------------------------------------------------------
 
     def get_project_dir(self, proj_id):
+        if not proj_id:
+            return None
         candidates = [
+            ROOT / "shorts" / "jobs" / proj_id,
             ROOT / "shorts" / proj_id,
             ROOT / "ai-shorts" / proj_id,
             ROOT / "vox-shorts" / proj_id,
@@ -463,7 +604,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             if not base_dir.exists():
                 continue
             for item in sorted(base_dir.iterdir()):
-                if item.is_dir() and not item.name.startswith("."):
+                if item.is_dir() and not item.name.startswith(".") and item.name != "jobs":
                     beats_file = item / "beats.json"
                     scenes_file = item / "scenes.json"
                     target_file = beats_file if beats_file.exists() else (scenes_file if scenes_file.exists() else None)
@@ -608,13 +749,49 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": res.stderr or res.stdout}, status=500)
 
     def handle_youtube_upload(self, body):
-        title = body.get("title", "AI Generated Short")
-        cmd = [sys.executable, str(ROOT / "upload_youtube.py"), "--title", title]
-        res = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
-        if res.returncode == 0:
-            self.send_json({"ok": True, "message": "Uploaded to YouTube!", "output": res.stdout})
-        else:
-            self.send_json({"ok": False, "error": res.stderr or res.stdout}, status=500)
+        video_raw = (body.get("videoPath") or body.get("videoUrl") or "").strip()
+        title = (body.get("title") or "").strip()
+        description = (body.get("description") or "").strip()
+        privacy = (body.get("privacy") or "private").strip().lower()
+        confirmed = bool(body.get("confirmed", False))
+        dry_run = bool(body.get("dryRun", False))
+
+        if not confirmed:
+            return self.send_json({"ok": False, "stage": "confirmation_required", "error": "Explicit user confirmation is required before YouTube upload."}, status=400)
+        if not video_raw:
+            return self.send_json({"ok": False, "stage": "input_validation", "error": "Selected video path is required for YouTube upload."}, status=400)
+        if not title:
+            return self.send_json({"ok": False, "stage": "input_validation", "error": "Video title is required for YouTube upload."}, status=400)
+
+        try:
+            vpath = _resolve_safe_path(video_raw)
+        except ValueError as e:
+            return self.send_json({"ok": False, "stage": "input_validation", "error": str(e)}, status=400)
+
+        vcheck = validate_media_file(vpath, require_video=True, require_audio=False, min_duration=0.2, min_bytes=1024, check_decode=True)
+        if not vcheck.get("ok"):
+            return self.send_json({"ok": False, "stage": "media_validation", "error": f"Selected video is invalid: {vcheck.get('error')}"}, status=400)
+
+        cmd = [
+            _get_python_exe(),
+            str(ROOT / "upload_youtube.py"),
+            "--video", str(vpath),
+            "--title", title,
+            "--description", description,
+            "--privacy", privacy,
+            "--confirm",
+        ]
+        if dry_run:
+            cmd.append("--dry-run")
+
+        rc, out, err = run_subprocess_safe(cmd, cwd=ROOT, timeout=300)
+        if rc == 0:
+            try:
+                parsed = json.loads(out)
+                return self.send_json(parsed)
+            except Exception:
+                return self.send_json({"ok": True, "message": "Uploaded to YouTube!", "output": out})
+        return self.send_json({"ok": False, "stage": "youtube_upload", "error": err or out or f"YouTube uploader exited with code {rc}"}, status=500)
 
     def handle_create_short(self, body):
         title = body.get("title", "New AI Short")
@@ -663,36 +840,65 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_json({"ok": True, "url": "http://localhost:3000", "message": "Remotion Studio launching at http://localhost:3000"})
 
     def handle_generate_from_prompt(self, body):
-        raw_prompt = body.get("prompt", "").strip()
+        raw_prompt = (body.get("prompt") or "").strip()
         prompt = raw_prompt or "A cinematic photorealistic video scene with smooth natural motion"
-        category = body.get("category", "cloud_gpu").lower()
-        voice = body.get("voice", "af_heart")
+        category = (body.get("category") or "cloud_gpu").lower()
+        voice = body.get("voice") or "af_heart"
         speed = float(body.get("speed", 1.0))
-        sfx = body.get("sfx", True)
-        music = body.get("music", "lofi-warm")
-        captions = bool(body.get("captions", False))  # Default False: don't create captions for all videos
+        sfx = bool(body.get("sfx", True))
+        music = body.get("music") or "lofi-warm"
+        captions = bool(body.get("captions", False))
+        allow_loop = bool(body.get("allowLoop", False))
         imported_video_path = body.get("videoPath")
+
+        req_job_id = re.sub(r'[^a-zA-Z0-9_\-]', '', str(body.get("jobId") or ""))
+        job_id = req_job_id or f"job_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+        job_dir = ROOT / "shorts" / "jobs" / job_id
+        if job_dir.exists():
+            job_id = f"{job_id}_{uuid.uuid4().hex[:6]}"
+            job_dir = ROOT / "shorts" / "jobs" / job_id
+
+        raw_dir = job_dir / "raw"
+        scenes_dir = job_dir / "scenes"
+        work_dir = job_dir / "work"
+        for d in (job_dir, raw_dir, scenes_dir, work_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        log_path = job_dir / "generation.log"
+        beats_file = job_dir / "beats.json"
+        script_file = job_dir / "script.json"
+        voice_out_wav = job_dir / "voice.wav"
+        timings_json = job_dir / "timings.json"
+        final_short_path = job_dir / "final_short.mp4"
+
+        def fail_job(stage: str, error_msg: str, status_code: int = 500):
+            safe_err = redact_secrets(error_msg)
+            append_job_log(log_path, f"FAILED [{stage}]: {safe_err}")
+            set_job_status(job_id, status="failed", stage=stage, statusText=safe_err, error=safe_err, indeterminate=False)
+            return self.send_json({"ok": False, "jobId": job_id, "stage": stage, "error": safe_err}, status=status_code)
+
+        set_job_status(job_id, status="running", stageIndex=1, stage="script_and_validation", statusText="Preparing isolated job workspace & script...", indeterminate=True)
+        append_job_log(log_path, f"Started job={job_id} category={category} voice={voice} captions={captions} music={music} sfx={sfx}")
 
         from tools.gen_hunyuan import parse_duration_from_prompt
         req_dur = body.get("duration")
         if req_dur and float(req_dur) > 0:
-            # Prefer explicit duration in prompt if specified (e.g. "10-second"), else use UI selector
             prompt_dur = parse_duration_from_prompt(prompt, 0.0)
             target_duration = prompt_dur if re.search(r'\b\d+\s*[- ]?\s*seconds?\b', prompt, re.IGNORECASE) else float(req_dur)
         else:
             target_duration = parse_duration_from_prompt(prompt, 10.0)
 
-        # Avoid reading pure camera/negative specification prompts aloud as robotic speech
         is_visual_spec = any(tag in prompt.lower() for tag in ["no cgi", "24fps", "4k resolution", "no animation", "no distorted", "shallow depth of field", "duration exactly", "shot on a"])
         skip_voice = (voice == "none") or (is_visual_spec and category in ["cloud_gpu", "hunyuan", "wan", "kling", "freevideo", "longcat"])
 
+        if category == "avatar" and voice == "none":
+            return fail_job("input_validation", "Talking Avatar mode requires a spoken voiceover (select a voice instead of 'No Voiceover').", status_code=400)
+
         custom_title = (prompt[:48].strip() + "...") if len(prompt) > 48 else prompt
-        custom_vo = [
-            {"beat": "scene", "text": prompt, "start": 0.2, "end": 5.0}
-        ]
+        custom_scenes = None
+        custom_vo = [{"beat": "scene", "text": prompt, "start": 0.2, "end": max(3.0, min(target_duration, 5.0))}]
 
         if category == "storyboard":
-            proj_id = "short-storyboard"
             custom_title = "Multi-Scene Storyboard"
             persona_id = body.get("persona", "3d_cartoon")
             scenes_count = int(body.get("scenesCount", 4))
@@ -702,289 +908,319 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 from tools.character_consistency import BUILTIN_PERSONAS
                 p_info = BUILTIN_PERSONAS.get(persona_id, BUILTIN_PERSONAS["3d_cartoon"])
                 custom_scenes = decompose_story(prompt, p_info["name"], scenes_count)
-            custom_vo = [
-                {"beat": s.get("beat", f"scene_{i+1}"), "text": s.get("narration", s.get("text", "")), "start": round(i*4.0, 2), "end": round((i+1)*4.0, 2)}
-                for i, s in enumerate(custom_scenes)
-            ]
-        elif category in ["cinema", "cinema-video"]:
-            proj_id = "short-cinema"
-        elif category == "avatar":
-            proj_id = "short-avatar"
-        else:
-            proj_id = "short-prompt"
+            cur_t = 0.0
+            custom_vo = []
+            for i, s in enumerate(custom_scenes):
+                sdur = float(s.get("duration", 4.0))
+                custom_vo.append({
+                    "beat": s.get("beat", f"scene_{i+1}"),
+                    "text": s.get("narration", s.get("text", "")),
+                    "start": round(cur_t, 2),
+                    "end": round(cur_t + sdur, 2),
+                })
+                cur_t += sdur
 
-        pdir = ROOT / "shorts" / proj_id
-        pdir.mkdir(parents=True, exist_ok=True)
+        bdata = {"title": custom_title, "format": {"width": 1080, "height": 1920, "fps": 30, "durationSec": target_duration}, "vo": custom_vo}
+        if not skip_voice and category not in ("storyboard", "avatar"):
+            try:
+                from tools import maitoken_client
+                ai_script = maitoken_client.generate_script(prompt, category)
+                if ai_script and "vo" in ai_script:
+                    bdata["title"] = ai_script.get("title", custom_title)
+                    bdata["vo"] = ai_script["vo"]
+            except Exception as e:
+                append_job_log(log_path, f"Script generator warning (using prompt script): {e}")
 
-        rel_proj = str(pdir.relative_to(ROOT)).replace("\\", "/")
-        py_exe = sys.executable
-        venv_py = ROOT / ".venv-kokoro" / "Scripts" / "python.exe"
-        if venv_py.exists():
-            py_exe = str(venv_py)
+        beats_file.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
+        script_file.write_text(json.dumps({
+            "jobId": job_id,
+            "prompt": prompt,
+            "category": category,
+            "targetDuration": target_duration,
+            "voice": voice,
+            "speed": speed,
+            "music": music,
+            "sfx": sfx,
+            "captions": captions,
+            "allowLoop": allow_loop,
+            "title": bdata["title"],
+            "vo": bdata["vo"],
+        }, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        # Apply AI script or prompt-driven VO script directly (never hijack with canned templates)
-        beats_file = pdir / "beats.json"
-        bdata = {"title": custom_title, "vo": custom_vo}
-        try:
-            from tools import maitoken_client
-            ai_script = maitoken_client.generate_script(prompt, category)
-            if ai_script and "vo" in ai_script:
-                bdata["title"] = ai_script.get("title", custom_title)
-                bdata["vo"] = ai_script["vo"]
-        except Exception as e:
-            print(f"[Scripting Fallback] {e}")
-
-        with open(beats_file, "w", encoding="utf-8") as f:
-            json.dump(bdata, f, indent=2, ensure_ascii=False)
-
-        # 1. Synthesize voice with Kokoro or Edge-TTS (unless ambient/visual-only mode)
-        voice_out_wav = pdir / "output" / "kokoro" / "voice.wav"
-        voice_out_wav.parent.mkdir(parents=True, exist_ok=True)
+        py_exe = _get_python_exe()
         is_edge = "-" in voice
 
+        # 2. Voiceover Generation (strictly checked; never silent fallback)
         if skip_voice:
-            print("[Unified Engine] Visual-only / Ambient mode (skipping spoken prompt reading).")
-            if voice_out_wav.exists():
-                voice_out_wav.unlink()
+            set_job_status(job_id, stageIndex=2, stage="voice_generation", statusText="Skipping voiceover (ambient/visual mode)...", indeterminate=True)
+            append_job_log(log_path, "Voice generation skipped (voice=none or visual-spec prompt).")
         elif is_edge:
-            full_text = prompt if (category == "avatar" or is_edge) and prompt else (" ".join(item.get("text", "") for item in custom_vo) if custom_vo else prompt)
-            timings_json = pdir / "output" / "kokoro" / "timings.json"
+            set_job_status(job_id, stageIndex=2, stage="voice_generation", statusText=f"Synthesizing Edge-TTS neural voice ({voice})...", indeterminate=True)
+            full_text = prompt if category == "avatar" and prompt else (" ".join(item.get("text", "") for item in bdata.get("vo", [])) or prompt)
             cmd_voice = [
                 py_exe, str(ROOT / "tools" / "gen_voice_multilingual.py"),
                 "--text", full_text,
                 "--voice", voice,
                 "--speed", str(speed),
                 "--out", str(voice_out_wav),
-                "--timings", str(timings_json)
+                "--timings", str(timings_json),
             ]
-            subprocess.run(cmd_voice, cwd=str(ROOT), capture_output=True)
+            rc, out, err = run_subprocess_safe(cmd_voice, cwd=ROOT, timeout=120)
+            append_job_log(log_path, f"Edge-TTS rc={rc} out={out[-400:]} err={err[-400:]}")
+            if rc != 0:
+                stage = "missing_dependency" if "No module named" in err else "voice_generation"
+                return fail_job(stage, f"Voice generation (Edge-TTS) failed: {err or out or f'exit code {rc}'}")
+            vcheck = validate_media_file(voice_out_wav, require_video=False, require_audio=True, min_duration=0.1, min_bytes=256)
+            if not vcheck.get("ok"):
+                return fail_job("voice_generation", f"Edge-TTS produced invalid voice audio: {vcheck.get('error')}")
             if timings_json.exists():
                 try:
-                    with open(timings_json, encoding="utf-8") as f_tim:
-                        w_list = json.load(f_tim)
+                    w_list = json.loads(timings_json.read_text(encoding="utf-8"))
                     from tools.gen_voice_multilingual import words_to_vo_beats
                     vo_beats = words_to_vo_beats(w_list)
-                    if vo_beats and beats_file.exists():
-                        with open(beats_file, "r", encoding="utf-8") as f:
-                            bdata = json.load(f)
+                    if vo_beats:
+                        bdata = json.loads(beats_file.read_text(encoding="utf-8"))
                         bdata["vo"] = vo_beats
-                        bdata["title"] = custom_title or bdata.get("title", proj_id)
-                        with open(beats_file, "w", encoding="utf-8") as f:
-                            json.dump(bdata, f, indent=2, ensure_ascii=False)
+                        beats_file.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
                 except Exception as e:
-                    print(f"[Timings sync error] {e}")
+                    append_job_log(log_path, f"Timings sync warning: {e}")
+                    if captions:
+                        return fail_job("caption_generation", f"Failed to synchronize caption timings: {e}")
         else:
-            cmd_voice = [py_exe, str(ROOT / "tools" / "gen_voice_kokoro.py"), "--project", rel_proj, "--voice", voice, "--speed", str(speed)]
-            subprocess.run(cmd_voice, cwd=str(ROOT), capture_output=True)
-            if captions:
-                cmd_caps = [py_exe, str(ROOT / "tools" / "update_kokoro_captions.py"), "--project", rel_proj]
-                subprocess.run(cmd_caps, cwd=str(ROOT), capture_output=True)
+            set_job_status(job_id, stageIndex=2, stage="voice_generation", statusText=f"Synthesizing Kokoro neural voice ({voice})...", indeterminate=True)
+            cmd_voice = [
+                py_exe, str(ROOT / "tools" / "gen_voice_kokoro.py"),
+                "--beats", str(beats_file),
+                "--out", str(voice_out_wav),
+                "--timings", str(timings_json),
+                "--voice", voice,
+                "--speed", str(speed),
+            ]
+            rc, out, err = run_subprocess_safe(cmd_voice, cwd=ROOT, timeout=180)
+            append_job_log(log_path, f"Kokoro rc={rc} out={out[-400:]} err={err[-400:]}")
+            if rc != 0:
+                stage = "missing_dependency" if "No module named" in err or "Missing Kokoro model" in err else "voice_generation"
+                return fail_job(stage, f"Voice generation (Kokoro) failed: {err or out or f'exit code {rc}'}")
+            vcheck = validate_media_file(voice_out_wav, require_video=False, require_audio=True, min_duration=0.1, min_bytes=256)
+            if not vcheck.get("ok"):
+                return fail_job("voice_generation", f"Kokoro produced invalid voice audio: {vcheck.get('error')}")
 
-        # 3. Read metadata & script
-        beats_file = pdir / "beats.json"
-        title = proj_id
-        script_text = ""
-        if beats_file.exists():
-            with open(beats_file, encoding="utf-8") as f:
-                bdata = json.load(f)
-                title = bdata.get("title", proj_id)
-                script_lines = [item.get("text", "") for item in bdata.get("vo", [])]
-                script_text = " ".join(script_lines)
+        # Reload updated metadata after TTS
+        bdata = json.loads(beats_file.read_text(encoding="utf-8"))
+        title = bdata.get("title", custom_title)
+        script_text = " ".join(item.get("text", "") for item in bdata.get("vo", []))
+        script_file.write_text(json.dumps({
+            **json.loads(script_file.read_text(encoding="utf-8")),
+            "title": title,
+            "vo": bdata.get("vo", []),
+            "script": script_text,
+        }, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        # 4. Generate or Resolve Video File
-        video_url = None
+        # 3. Video Generation / Input Resolution (isolated inside job_dir)
+        set_job_status(job_id, stageIndex=3, stage="video_generation", statusText=f"Generating / validating visual footage ({category})...", indeterminate=True)
         raw_video = None
-        balance_note = ""
 
-        out_dir = pdir / "output"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        final_short_path = out_dir / f"final_short_{int(time.time())}.mp4"
-
-        # Check imported video
         if imported_video_path:
-            p_imp = (ROOT / imported_video_path.lstrip("/")).resolve()
-            if p_imp.exists():
-                raw_video = p_imp
+            try:
+                p_imp = _resolve_safe_path(imported_video_path)
+            except ValueError as e:
+                return fail_job("input_validation", str(e), status_code=400)
+            imp_check = validate_media_file(p_imp, require_video=True, require_audio=False, min_duration=0.2, check_decode=True)
+            if not imp_check.get("ok"):
+                return fail_job(imp_check.get("stage", "media_validation"), f"Uploaded/selected video is invalid: {imp_check.get('error')}", status_code=400)
+            raw_video = p_imp
+            append_job_log(log_path, f"Using uploaded video: {p_imp.name} ({imp_check['duration']:.2f}s)")
 
-        # Check Talking Head Avatar
-        avatar_img_path = body.get("avatarPath")
-        if not raw_video and (category == "avatar" or avatar_img_path):
-            p_img = (ROOT / avatar_img_path.lstrip("/")).resolve() if avatar_img_path else (ROOT / "media" / "projects" / "dancing-girl" / "b1-dance.png")
-            out_avatar_mp4 = out_dir / "avatar_raw.mp4"
+        elif category == "avatar":
+            avatar_img_path = body.get("avatarPath")
+            demo_preset = body.get("demoAsset")
+            if avatar_img_path:
+                try:
+                    p_img = _resolve_safe_path(avatar_img_path)
+                except ValueError as e:
+                    return fail_job("input_validation", str(e), status_code=400)
+            elif demo_preset:
+                try:
+                    p_img = _resolve_safe_path(demo_preset)
+                except ValueError as e:
+                    return fail_job("input_validation", str(e), status_code=400)
+            else:
+                return fail_job("input_validation", "Portrait image is required for Talking Avatar mode. Please upload a portrait photo.", status_code=400)
+
+            img_check = validate_image_file(p_img)
+            if not img_check.get("ok"):
+                return fail_job("input_validation", f"Invalid avatar portrait image: {img_check.get('error')}", status_code=400)
+
+            out_avatar_mp4 = raw_dir / "avatar_raw.mp4"
             cmd_avatar = [
                 py_exe, str(ROOT / "tools" / "gen_talking_avatar.py"),
                 "--image", str(p_img),
                 "--audio", str(voice_out_wav),
-                "--out", str(out_avatar_mp4)
+                "--out", str(out_avatar_mp4),
             ]
-            subprocess.run(cmd_avatar, cwd=str(ROOT), capture_output=True)
-            if out_avatar_mp4.exists():
-                raw_video = out_avatar_mp4
+            if body.get("allowLocalAvatar"):
+                cmd_avatar.append("--allow-local-fallback")
+            rc, out, err = run_subprocess_safe(cmd_avatar, cwd=ROOT, timeout=360)
+            append_job_log(log_path, f"Avatar rc={rc} out={out[-400:]} err={err[-400:]}")
+            if rc != 0 or not out_avatar_mp4.exists():
+                return fail_job("video_generation", f"Talking Avatar generation failed: {err or out or f'exit code {rc}'}")
+            raw_video = out_avatar_mp4
 
-        # Check Multi-Scene Storyboard
-        if not raw_video and category == "storyboard":
+        elif category == "storyboard":
             persona_id = body.get("persona", "3d_cartoon")
             scenes_count = int(body.get("scenesCount", 4))
             c_scenes = body.get("scenes") or custom_scenes
-
             from tools.storyboard_engine import build_storyboard
-            res_sb = build_storyboard(prompt, pdir, persona_id=persona_id, scene_count=scenes_count, custom_scenes=c_scenes)
-            if res_sb.get("ok"):
-                raw_sb_path = Path(res_sb.get("raw_video", ""))
-                if raw_sb_path.exists():
-                    raw_video = raw_sb_path
+            res_sb = build_storyboard(prompt, job_dir, persona_id=persona_id, scene_count=scenes_count, custom_scenes=c_scenes)
+            append_job_log(log_path, f"Storyboard result ok={res_sb.get('ok')} stage={res_sb.get('stage')} err={res_sb.get('error')}")
+            if not res_sb.get("ok"):
+                return fail_job(res_sb.get("stage", "video_generation"), res_sb.get("error") or "Storyboard generation failed.")
+            raw_video = Path(res_sb["raw_video"])
 
-        # Check Kaggle / Colab Cloud GPU explicitly when selected
-        env = load_env_dict()
-        colab_endpoint = env.get("COLAB_VIDEO_ENDPOINT")
-        cloud_err = ""
-        if not raw_video and category == "cloud_gpu":
-            if not colab_endpoint:
-                cloud_err = "No Kaggle / Cloud GPU Tunnel URL configured in Settings."
-            else:
-                try:
-                    import tools.gen_hunyuan as gh
-                    out_colab = out_dir / f"cloud_gpu_{int(time.time())}.mp4"
-                    print(f"[Unified Engine] Dispatching to Kaggle / Cloud GPU: {colab_endpoint} (Duration: {target_duration}s)...")
-                    ok_colab = gh.generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
-                    if ok_colab and out_colab.exists():
-                        raw_video = out_colab
-                    else:
-                        cloud_err = gh.LAST_CLOUD_ERROR or "Cloud GPU tunnel unreachable or job failed."
-                except Exception as e:
-                    cloud_err = str(e)
-                    print(f"[Unified Engine Cloud GPU error] {e}")
-
-        # Check Freefield Cinema Studio & 33 Camera Moves
-        if not raw_video and category in ["cinema", "cinema-video"]:
-            c_move = body.get("cameraMove", "dolly_in")
-            c_genre = body.get("genre", "general")
-            c_era = body.get("era", "modern")
-            c_camera = body.get("camera", "arri")
-            c_lens = body.get("lens", "anamorphic")
-            c_lighting = body.get("lighting", "cinematic")
-            c_palette = body.get("palette", "teal_orange")
-
+        elif category in ["cinema", "cinema-video"]:
             from tools.cinema_studio import generate_cinema_short
             res_cin = generate_cinema_short(
-                prompt, out_dir,
-                camera_move=c_move, genre=c_genre, era=c_era,
-                camera=c_camera, lens=c_lens, lighting=c_lighting, palette=c_palette
+                prompt,
+                raw_dir,
+                camera_move=body.get("cameraMove", "dolly_in"),
+                genre=body.get("genre", "general"),
+                era=body.get("era", "modern"),
+                camera=body.get("camera", "arri"),
+                lens=body.get("lens", "anamorphic"),
+                lighting=body.get("lighting", "cinematic"),
+                palette=body.get("palette", "teal_orange"),
+                duration=target_duration,
             )
-            if res_cin.get("ok"):
-                raw_c_path = Path(res_cin["raw_video"])
-                if raw_c_path.exists():
-                    raw_video = raw_c_path
+            append_job_log(log_path, f"Cinema result ok={res_cin.get('ok')} stage={res_cin.get('stage')} err={res_cin.get('error')}")
+            if not res_cin.get("ok"):
+                return fail_job(res_cin.get("stage", "video_generation"), res_cin.get("error") or "Cinema Studio generation failed.")
+            raw_video = Path(res_cin["raw_video"])
 
-        # Check HunyuanVideo
-        if not raw_video and category == "hunyuan":
-            out_hunyuan = out_dir / "hunyuan_raw.mp4"
+        elif category == "cloud_gpu":
+            env = load_env_dict()
+            colab_endpoint = env.get("COLAB_VIDEO_ENDPOINT", "").strip()
+            if not colab_endpoint:
+                return fail_job("gpu_connection", "No Cloud GPU Tunnel URL configured in Settings.", status_code=400)
+            import tools.gen_hunyuan as gh
+            out_colab = raw_dir / "cloud_gpu_raw.mp4"
+            ok_colab = gh.generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
+            append_job_log(log_path, f"Cloud GPU ok={ok_colab} err={gh.LAST_CLOUD_ERROR}")
+            if not ok_colab or not out_colab.exists():
+                detail = gh.LAST_CLOUD_ERROR or "Cloud GPU tunnel unreachable or job failed."
+                if "11001" in detail or "530" in detail or "getaddrinfo" in detail:
+                    detail += " -> Cloud GPU tunnel expired/stopped. Re-run the notebook cell and update Settings."
+                return fail_job("gpu_connection", detail)
+            raw_video = out_colab
+
+        elif category == "hunyuan":
+            out_hunyuan = raw_dir / "hunyuan_raw.mp4"
             cmd_hunyuan = [py_exe, str(ROOT / "tools" / "gen_hunyuan.py"), "--prompt", prompt, "--out", str(out_hunyuan)]
-            res_h = subprocess.run(cmd_hunyuan, cwd=str(ROOT), capture_output=True, text=True)
-            if out_hunyuan.exists() and res_h.returncode == 0:
-                raw_video = out_hunyuan
+            rc, out, err = run_subprocess_safe(cmd_hunyuan, cwd=ROOT, timeout=900)
+            append_job_log(log_path, f"Hunyuan rc={rc} out={out[-400:]} err={err[-400:]}")
+            if rc != 0 or not out_hunyuan.exists():
+                return fail_job("video_generation", f"HunyuanVideo failed: {err or out or f'exit code {rc}'}")
+            raw_video = out_hunyuan
 
-        # Check FreeVideo
-        if not raw_video and category == "freevideo":
-            out_freevideo = out_dir / "freevideo_raw.mp4"
+        elif category == "freevideo":
+            out_freevideo = raw_dir / "freevideo_raw.mp4"
             cmd_fv = [py_exe, str(ROOT / "tools" / "gen_freevideo.py"), "--prompt", prompt, "--out", str(out_freevideo)]
-            res_fv = subprocess.run(cmd_fv, cwd=str(ROOT), capture_output=True, text=True)
-            if out_freevideo.exists() and res_fv.returncode == 0:
-                raw_video = out_freevideo
+            rc, out, err = run_subprocess_safe(cmd_fv, cwd=ROOT, timeout=900)
+            append_job_log(log_path, f"FreeVideo rc={rc} out={out[-400:]} err={err[-400:]}")
+            if rc != 0 or not out_freevideo.exists():
+                return fail_job("video_generation", f"FreeVideo failed: {err or out or f'exit code {rc}'}")
+            raw_video = out_freevideo
 
-        # Check LongCat-Video
-        if not raw_video and category == "longcat":
-            out_longcat = out_dir / "longcat_raw.mp4"
+        elif category == "longcat":
+            out_longcat = raw_dir / "longcat_raw.mp4"
             cmd_lc = [py_exe, str(ROOT / "tools" / "gen_longcat.py"), "--prompt", prompt, "--out", str(out_longcat)]
-            res_lc = subprocess.run(cmd_lc, cwd=str(ROOT), capture_output=True, text=True)
-            if out_longcat.exists() and res_lc.returncode == 0:
-                raw_video = out_longcat
+            rc, out, err = run_subprocess_safe(cmd_lc, cwd=ROOT, timeout=900)
+            append_job_log(log_path, f"LongCat rc={rc} out={out[-400:]} err={err[-400:]}")
+            if rc != 0 or not out_longcat.exists():
+                return fail_job("video_generation", f"LongCat-Video failed: {err or out or f'exit code {rc}'}")
+            raw_video = out_longcat
 
-        # Check Comfy Router (Wan 2.5 / Kling) when explicitly selected
-        if not raw_video and category in ["wan", "kling"]:
-            out_comfy = out_dir / f"{category}_raw.mp4"
+        elif category in ["wan", "kling"]:
+            out_comfy = raw_dir / f"{category}_raw.mp4"
             from tools import comfy_client
             model_name = "kling/kling-3.0-turbo" if category == "kling" else "wan/wan2.5-t2v-preview"
-            res_cf = comfy_client.generate_video(prompt, out_comfy, model=model_name)
-            if res_cf.get("ok") and out_comfy.exists():
-                raw_video = out_comfy
-            elif res_cf.get("error"):
-                cloud_err = f"Comfy Router: {res_cf.get('error')}"
+            res_cf = comfy_client.generate_video(prompt, out_comfy, model=model_name, duration=int(target_duration))
+            append_job_log(log_path, f"Comfy Router ok={res_cf.get('ok')} err={res_cf.get('error')}")
+            if not res_cf.get("ok") or not out_comfy.exists():
+                return fail_job("video_generation", f"Comfy Router failed: {res_cf.get('error') or res_cf.get('message') or 'No video returned'}")
+            raw_video = out_comfy
 
-        # Check Connected Google Colab Cloud GPU Hub (only for non-cloud_gpu, non-wan/kling fallback)
-        if not raw_video and category not in ["cloud_gpu", "wan", "kling"] and colab_endpoint:
-            try:
-                import tools.gen_hunyuan as gh
-                out_colab = out_dir / f"colab_raw_{int(time.time())}.mp4"
-                print(f"[Unified Engine] Dispatching to Colab Cloud GPU: {colab_endpoint} (Duration: {target_duration}s)...")
-                ok_colab = gh.generate_via_colab_tunnel(prompt, out_colab, colab_endpoint, duration=target_duration)
-                if ok_colab and out_colab.exists():
-                    raw_video = out_colab
-                elif not cloud_err:
-                    cloud_err = gh.LAST_CLOUD_ERROR
-            except Exception as e:
-                print(f"[Unified Engine Colab fallback] {e}")
+        else:
+            return fail_job("input_validation", f"Unsupported generation core '{category}'.", status_code=400)
 
-        # Never fall back to fake 2D image-zoom / Pollinations templates!
-        if not raw_video:
-            detail = f" ({cloud_err})" if cloud_err else ""
-            if "11001" in detail or "530" in detail or "getaddrinfo" in detail:
-                detail += " -> Your Kaggle tunnel expired/stopped! Re-run Cell 3 in Kaggle and paste the new URL under Settings."
-            return self.send_json({
-                "ok": False,
-                "error": f"Cloud GPU failed{detail}"
-            }, status=500)
+        # Validate raw video strictly before compositing
+        raw_check = validate_media_file(raw_video, require_video=True, require_audio=False, min_duration=0.1, check_decode=True)
+        if not raw_check.get("ok"):
+            return fail_job(raw_check.get("stage", "media_validation"), f"Generated raw video failed validation: {raw_check.get('error')}")
 
-        # 5. Universal Video Compositor Pass (Composite Raw Video + Voice/Ambient + Ducked Music + SFX + Captions)
-        voice_wav = pdir / "output" / "kokoro" / "voice.wav"
-        if raw_video and raw_video.exists():
-            audio_arg = str(voice_wav) if (not skip_voice and voice_wav.exists()) else "none"
-            cmd_comp = [
-                py_exe, str(ROOT / "tools" / "video_compositor.py"),
-                "--video", str(raw_video),
-                "--audio", audio_arg,
-                "--beats", str(beats_file),
-                "--out", str(final_short_path),
-                "--music", str(music),
-                "--duration", str(target_duration)
-            ]
-            if sfx and not skip_voice:
-                cmd_comp.append("--sfx")
-            else:
-                cmd_comp.append("--no-sfx")
-            if captions:
-                cmd_comp.append("--captions")
-            else:
-                cmd_comp.append("--no-captions")
+        # 4. Compositing & Validation (never return raw_video if compositing fails)
+        set_job_status(job_id, stageIndex=4, stage="ffmpeg_compositing", statusText="Compositing video, audio bed, SFX & validating MP4...", indeterminate=True)
+        audio_arg = str(voice_out_wav) if (not skip_voice and voice_out_wav.exists()) else "none"
+        cmd_comp = [
+            py_exe, str(ROOT / "tools" / "video_compositor.py"),
+            "--video", str(raw_video),
+            "--audio", audio_arg,
+            "--beats", str(beats_file),
+            "--out", str(final_short_path),
+            "--work-dir", str(work_dir),
+            "--music", str(music),
+            "--duration", str(target_duration),
+        ]
+        if sfx and not skip_voice:
+            cmd_comp.append("--sfx")
+        else:
+            cmd_comp.append("--no-sfx")
+        if captions:
+            cmd_comp.append("--captions")
+        else:
+            cmd_comp.append("--no-captions")
+        if allow_loop:
+            cmd_comp.append("--allow-loop")
 
-            res_c = subprocess.run(cmd_comp, cwd=str(ROOT), capture_output=True, text=True)
-            if res_c.returncode == 0 and final_short_path.exists():
-                video_url = "/" + str(final_short_path.relative_to(ROOT)).replace("\\", "/")
-            else:
-                print(f"[Compositor fallback] returncode={res_c.returncode}\n{res_c.stderr}")
+        rc_c, out_c, err_c = run_subprocess_safe(cmd_comp, cwd=ROOT, timeout=300)
+        append_job_log(log_path, f"Compositor rc={rc_c} out={out_c[-500:]} err={err_c[-500:]}")
+        if rc_c != 0 or not final_short_path.exists():
+            stage = "ffmpeg_compositing"
+            err_msg = err_c or out_c or f"Compositor exited with code {rc_c}"
+            for line in reversed((err_c or "").splitlines()):
+                line = line.strip()
+                if line.startswith("{") and '"error"' in line:
+                    try:
+                        parsed_err = json.loads(line)
+                        stage = parsed_err.get("stage", stage)
+                        err_msg = parsed_err.get("error", err_msg)
+                        break
+                    except Exception:
+                        pass
+            return fail_job(stage, err_msg)
 
-        # 6. Video resolution from freshly generated raw_video only (never serve old stale template clips)
-        if not video_url and raw_video and raw_video.exists():
-            video_url = "/" + str(raw_video.relative_to(ROOT)).replace("\\", "/")
-        if not video_url:
-            return self.send_json({
-                "ok": False,
-                "error": "Video compositing failed to produce an output file."
-            }, status=500)
+        has_audio_track = (audio_arg != "none") or (sfx and not skip_voice) or (str(music).lower() not in ("none", "off", "disabled")) or bool(raw_check.get("has_audio"))
+        final_check = validate_media_file(final_short_path, require_video=True, require_audio=has_audio_track, min_duration=0.2, min_bytes=2048, check_decode=True)
+        if not final_check.get("ok"):
+            return fail_job(final_check.get("stage", "media_validation"), f"Final MP4 validation failed: {final_check.get('error')}")
 
-        if video_url:
-            balance_note = ""
+        video_url = "/" + str(final_short_path.relative_to(ROOT)).replace("\\", "/")
+        voice_url = ("/" + str(voice_out_wav.relative_to(ROOT)).replace("\\", "/")) if voice_out_wav.exists() else None
+        log_url = "/" + str(log_path.relative_to(ROOT)).replace("\\", "/")
 
-        voice_url = "/" + rel_proj + "/output/kokoro/voice.wav"
+        set_job_status(job_id, status="done", stageIndex=5, stage="completed", statusText="Video ready & validated.", videoUrl=video_url, indeterminate=False)
+        append_job_log(log_path, f"COMPLETED final_short={final_short_path.name} duration={final_check['duration']:.2f}s size={final_check['size']}")
 
         self.send_json({
             "ok": True,
-            "id": proj_id,
+            "jobId": job_id,
+            "id": job_id,
             "title": title,
             "script": script_text,
             "videoUrl": video_url,
             "voiceUrl": voice_url,
-            "note": balance_note
+            "logUrl": log_url,
+            "duration": final_check["duration"],
+            "note": ""
         })
 
     # -------------------------------------------------------------------------
@@ -1047,7 +1283,10 @@ def run_server():
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping server...")
+    finally:
         httpd.server_close()
-
-if __name__ == "__main__":
-    run_server()
+        try:
+            from tools import freefield_bridge
+            freefield_bridge.stop_freefield_server()
+        except Exception:
+            pass

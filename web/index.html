@@ -1080,7 +1080,7 @@
         <!-- Category / Engine -->
         <div class="option-group">
           <label class="option-label">AI Video Generation Core</label>
-          <select class="select-input" id="optCategory">
+          <select class="select-input" id="optCategory" onchange="onCategoryChange()">
             <option value="cloud_gpu" selected>🚀 Kaggle / Cloud GPU (Realistic 3D Motion)</option>
             <option value="cinema">🎥 Cinema Studio (Freefield 33 Camera Moves)</option>
             <option value="storyboard">🎬 Multi-Scene Storyboard & Consistency</option>
@@ -1285,7 +1285,8 @@
         <span class="config-hint">Launch <code>kaggle/Kaggle_VideoAI_Studio.ipynb</code> or Colab and paste the Cloudflare URL below:</span>
         <div style="display: flex; gap: 8px; align-items: center;">
           <input type="text" class="config-input" id="cfgColabUrl" placeholder="https://xxxx.trycloudflare.com" style="flex: 1;">
-          <button type="button" class="btn" onclick="testCloudConnection()" style="padding: 10px 14px; font-size: 11px; white-space: nowrap; background: #3b82f6; color: #fff;">⚡ Test</button>
+          <button type="button" class="btn" onclick="testCloudConnection()" style="padding: 10px 14px; font-size: 11px; white-space: nowrap; background: #3b82f6; color: #fff; border: none; border-radius: 6px; cursor: pointer;">⚡ Test</button>
+          <button type="button" class="btn" onclick="clearConfigField('COLAB_VIDEO_ENDPOINT', 'cfgColabUrl', 'https://xxxx.trycloudflare.com')" style="padding: 10px 10px; font-size: 11px; white-space: nowrap; background: #1f2937; color: #fca5a5; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">Clear</button>
         </div>
         <div id="cloudTestStatus" style="font-size: 11px; margin-top: 4px; display: none;"></div>
         <div style="margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap;">
@@ -1300,23 +1301,35 @@
 
       <div class="config-field">
         <label class="config-label">Fal.ai API Key (for serverless Hunyuan / MiniMax):</label>
-        <input type="password" class="config-input" id="cfgFalKey" placeholder="fal_key_...">
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <input type="password" class="config-input" id="cfgFalKey" placeholder="fal_key_..." style="flex: 1;">
+          <button type="button" onclick="clearConfigField('FAL_KEY', 'cfgFalKey', 'fal_key_...')" style="padding: 8px 10px; font-size: 11px; background: #1f2937; color: #fca5a5; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">Clear</button>
+        </div>
       </div>
 
       <div class="config-field">
         <label class="config-label">Replicate API Token (for serverless Hunyuan):</label>
-        <input type="password" class="config-input" id="cfgReplicateToken" placeholder="r8_...">
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <input type="password" class="config-input" id="cfgReplicateToken" placeholder="r8_..." style="flex: 1;">
+          <button type="button" onclick="clearConfigField('REPLICATE_API_TOKEN', 'cfgReplicateToken', 'r8_...')" style="padding: 8px 10px; font-size: 11px; background: #1f2937; color: #fca5a5; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">Clear</button>
+        </div>
       </div>
 
       <div class="config-field">
         <label class="config-label">MaiToken API Key:</label>
-        <input type="password" class="config-input" id="cfgMaiToken" placeholder="sk-easy-...">
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <input type="password" class="config-input" id="cfgMaiToken" placeholder="sk-easy-..." style="flex: 1;">
+          <button type="button" onclick="clearConfigField('MAITOKEN_API_KEY', 'cfgMaiToken', 'sk-easy-...')" style="padding: 8px 10px; font-size: 11px; background: #1f2937; color: #fca5a5; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">Clear</button>
+        </div>
       </div>
 
       <div class="config-field">
         <label class="config-label">ComfyUI Platform API Key (comfy.org Router):</label>
         <span class="config-hint">Supports Wan 2.5/2.7, Kling 3/4, MiniMax, LTX-Video, and Flux:</span>
-        <input type="password" class="config-input" id="cfgComfyKey" placeholder="comfyui-...">
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <input type="password" class="config-input" id="cfgComfyKey" placeholder="comfyui-..." style="flex: 1;">
+          <button type="button" onclick="clearConfigField('COMFY_API_KEY', 'cfgComfyKey', 'comfyui-...')" style="padding: 8px 10px; font-size: 11px; background: #1f2937; color: #fca5a5; border: 1px solid #374151; border-radius: 6px; cursor: pointer;">Clear</button>
+        </div>
       </div>
 
       <button class="btn-save-cfg" onclick="saveSettings()">Save & Connect</button>
@@ -1538,7 +1551,6 @@
         storyboardSection.style.display = 'none';
         cinemaSection.style.display = 'none';
         suggestions.style.display = 'none';
-        document.getElementById('optCategory').value = 'cloud_gpu';
       } else if (mode === 'avatar') {
         dropzone.classList.remove('active');
         avatarDropzone.classList.add('active');
@@ -1562,7 +1574,23 @@
         storyboardSection.style.display = 'none';
         cinemaSection.style.display = 'none';
         suggestions.style.display = 'flex';
-        document.getElementById('optCategory').value = 'cloud_gpu';
+        const curCat = document.getElementById('optCategory').value;
+        if (['cinema', 'storyboard', 'avatar'].includes(curCat)) {
+          document.getElementById('optCategory').value = 'cloud_gpu';
+        }
+      }
+    }
+
+    function onCategoryChange() {
+      const cat = document.getElementById('optCategory').value;
+      if (cat === 'cinema') {
+        switchMode('cinema');
+      } else if (cat === 'storyboard') {
+        switchMode('storyboard');
+      } else if (cat === 'avatar') {
+        switchMode('avatar');
+      } else if (currentMode === 'cinema' || currentMode === 'storyboard' || currentMode === 'avatar' || currentMode === 'faceswap') {
+        switchMode('prompt');
       }
     }
 
@@ -1580,35 +1608,48 @@
       const file = files[0];
       const preview = document.getElementById('facePreview');
       const fileNameEl = document.getElementById('faceFileName');
-      if (fileNameEl) fileNameEl.innerText = file.name;
+      if (fileNameEl) fileNameEl.innerText = file.name + ' (Uploading...)';
       if (preview) preview.style.display = 'inline-flex';
 
-      const formData = new FormData();
-      formData.append('file', file);
-      try {
-        const res = await fetch('/api/upload-video', {
-          method: 'POST',
-          body: formData
-        });
-        const data = await res.json();
-        if (data.ok) {
-          currentUploadedFacePath = data.path;
+      const reader = new FileReader();
+      reader.onload = async function() {
+        try {
+          const res = await fetch('/api/upload-video', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename: file.name, data: reader.result })
+          });
+          const data = await res.json();
+          if (data.ok && data.path) {
+            currentUploadedFacePath = data.path;
+            if (fileNameEl) fileNameEl.innerText = file.name + ' ✓ Ready';
+          } else {
+            currentUploadedFacePath = null;
+            if (fileNameEl) fileNameEl.innerText = file.name + ' ❌ Failed';
+            alert('Face upload error: ' + (data.error || 'Unknown error'));
+          }
+        } catch (err) {
+          currentUploadedFacePath = null;
+          alert('Face upload failed: ' + err);
         }
-      } catch (err) {
-        console.warn('Face upload error:', err);
-      }
+      };
+      reader.readAsDataURL(file);
     }
 
     async function executeFaceswap() {
+      if (!currentUploadedFacePath) {
+        alert('Please upload a source face image first.');
+        return;
+      }
       const preset = document.getElementById('optFaceswapPreset').value;
       const isVideo = document.getElementById('optFaceswapVideoMode').checked;
       const colorMatch = document.getElementById('optFaceswapColorMatch').checked;
 
-      // UI Transitions
+      // UI Transitions (real indeterminate loading status; no fake timers)
       document.getElementById('btnExecuteFaceswap').disabled = true;
       document.getElementById('resultCard').classList.remove('active');
       document.getElementById('progressCard').classList.add('active');
-      document.getElementById('progressStatusText').innerText = isVideo ? 'Processing video frames and swapping face...' : 'Blending facial features and lighting...';
+      document.getElementById('progressStatusText').innerText = isVideo ? 'Running local video face swap (processing frames)...' : 'Blending facial features and lighting...';
 
       secondsElapsed = 0;
       clearInterval(timerInterval);
@@ -1617,10 +1658,7 @@
         document.getElementById('progressTime').innerText = secondsElapsed + 's';
       }, 1000);
 
-      setStep(1);
-      setTimeout(() => setStep(2), 1000);
-      setTimeout(() => setStep(3), 2000);
-      setTimeout(() => setStep(4), 3500);
+      setStep(3);
 
       try {
         const endpoint = isVideo ? '/api/faceswap/swap-video' : '/api/faceswap/swap-image';
@@ -1636,16 +1674,16 @@
         });
 
         const data = await res.json();
-        setStep(5);
         clearInterval(timerInterval);
         document.getElementById('btnExecuteFaceswap').disabled = false;
 
         if (data.ok) {
+          setStep(5);
           const resultData = {
             title: isVideo ? `Video Recast (${preset})` : `Face Swap Photo (${preset})`,
-            script: "Face identity fused seamlessly using Poisson gradient blending & Reinhard color matching.",
+            script: "Face identity fused using Poisson gradient blending & Reinhard color matching.",
             videoUrl: isVideo ? data.url : null,
-            note: isVideo ? "Temporal EMA tracking ensured zero frame-to-frame jitter." : "Photo face swap ready."
+            note: isVideo ? "Temporal EMA tracking applied." : "Photo face swap ready."
           };
           showResult(resultData);
           if (!isVideo) {
@@ -1767,6 +1805,9 @@
           switchMode('storyboard');
         } else if (category === 'cinema') {
           switchMode('cinema');
+        } else {
+          switchMode('prompt');
+          document.getElementById('optCategory').value = category;
         }
       }
       if (lang) {
@@ -1890,9 +1931,25 @@
       }
     }
 
+    let currentGeneratedVideoUrl = null;
+    let currentGeneratedTitle = 'Generated Short';
+    let jobPollInterval = null;
+    const pendingClearKeys = new Set();
+
     async function startGeneration() {
       const prompt = document.getElementById('promptInput').value.trim();
-      if (!prompt && !currentUploadedVideoPath && !currentUploadedAvatarPath) {
+      const effectiveVideoPath = currentMode === 'upload' ? currentUploadedVideoPath : null;
+      const effectiveAvatarPath = currentMode === 'avatar' ? currentUploadedAvatarPath : null;
+
+      if (currentMode === 'upload' && !effectiveVideoPath) {
+        alert('Please drop or select a video clip first.');
+        return;
+      }
+      if (currentMode === 'avatar' && !effectiveAvatarPath) {
+        alert('Please upload a portrait photo for Talking Avatar mode.');
+        return;
+      }
+      if (!prompt && !effectiveVideoPath && !effectiveAvatarPath) {
         alert('Please enter a prompt, drop a video clip, or upload an avatar photo.');
         return;
       }
@@ -1903,24 +1960,38 @@
       const sfx = document.getElementById('optSfx').checked;
       const captions = document.getElementById('optCaptions') ? document.getElementById('optCaptions').checked : false;
       const music = document.getElementById('optMusicBed') ? document.getElementById('optMusicBed').value : 'lofi-warm';
+      const jobId = 'job_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
 
-      // UI Transitions
+      // UI Transitions (live backend status polling + indeterminate spinner; no fake timers)
       document.getElementById('btnGenerate').disabled = true;
       document.getElementById('resultCard').classList.remove('active');
       document.getElementById('progressCard').classList.add('active');
+      document.getElementById('progressStatusText').innerText = 'Starting job on backend...';
 
-      // Start Timer
       secondsElapsed = 0;
       clearInterval(timerInterval);
+      clearInterval(jobPollInterval);
       timerInterval = setInterval(() => {
         secondsElapsed++;
         document.getElementById('progressTime').innerText = secondsElapsed + 's';
       }, 1000);
 
       setStep(1);
-      setTimeout(() => setStep(2), 1200);
-      setTimeout(() => setStep(3), 2800);
-      setTimeout(() => setStep(4), 4800);
+      jobPollInterval = setInterval(async () => {
+        try {
+          const stRes = await fetch('/api/job-status?id=' + encodeURIComponent(jobId));
+          if (!stRes.ok) return;
+          const st = await stRes.json();
+          if (st.ok) {
+            if (st.stageIndex) setStep(st.stageIndex);
+            if (st.statusText) {
+              document.getElementById('progressStatusText').innerText = st.statusText;
+            }
+          }
+        } catch (e) {
+          document.getElementById('progressStatusText').innerText = 'Processing on backend (loading)...';
+        }
+      }, 650);
 
       try {
         const storyboardScenes = category === 'storyboard' ? getEditedStoryboardScenes() : null;
@@ -1939,6 +2010,7 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            jobId,
             prompt: prompt || 'Video Narration',
             category,
             voice,
@@ -1947,8 +2019,8 @@
             sfx,
             captions,
             music,
-            videoPath: currentUploadedVideoPath,
-            avatarPath: currentUploadedAvatarPath,
+            videoPath: effectiveVideoPath,
+            avatarPath: effectiveAvatarPath,
             persona: persona,
             scenesCount: scenesCount,
             scenes: storyboardScenes,
@@ -1963,18 +2035,18 @@
         });
 
         const data = await res.json();
+        clearInterval(jobPollInterval);
         if (!data.ok || !data.videoUrl) {
-          alert('Video generation error: ' + (data.error || 'No video was produced. Check Kaggle Cell 3 output.'));
+          alert(`Generation failed [${data.stage || 'error'}]: ${data.error || 'No video was produced.'}`);
           document.getElementById('btnGenerate').disabled = false;
           document.getElementById('progressCard').classList.remove('active');
           clearInterval(timerInterval);
           return;
         }
         setStep(5);
-        setTimeout(() => {
-          showResult(data);
-        }, 800);
+        showResult(data);
       } catch (err) {
+        clearInterval(jobPollInterval);
         alert('Generation error: ' + err);
         document.getElementById('btnGenerate').disabled = false;
         document.getElementById('progressCard').classList.remove('active');
@@ -1984,12 +2056,16 @@
 
     function showResult(data) {
       clearInterval(timerInterval);
+      clearInterval(jobPollInterval);
       document.getElementById('btnGenerate').disabled = false;
       document.getElementById('progressCard').classList.remove('active');
       document.getElementById('resultCard').classList.add('active');
 
-      document.getElementById('resTitle').innerText = data.title || 'Generated Short';
-      document.getElementById('resScript').innerText = data.script || 'Voice narration completed.';
+      currentGeneratedVideoUrl = data.videoUrl || null;
+      currentGeneratedTitle = data.title || 'Generated Short';
+
+      document.getElementById('resTitle').innerText = currentGeneratedTitle;
+      document.getElementById('resScript').innerText = data.script || 'No spoken narration.';
 
       const musicEl = document.getElementById('optMusicBed');
       const musicName = (musicEl && musicEl.value !== 'none') ? musicEl.options[musicEl.selectedIndex].text.replace(/^[^\w]+/, '').trim() : 'Voice Only';
@@ -2043,38 +2119,80 @@
       document.getElementById('promptInput').value = '';
       currentUploadedVideoPath = null;
       currentUploadedAvatarPath = null;
+      currentGeneratedVideoUrl = null;
       document.getElementById('dropPreview').style.display = 'none';
       document.getElementById('avatarPreview').style.display = 'none';
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
     async function uploadToYouTube() {
-      if (!confirm('Ready to upload this short to your YouTube channel?')) return;
+      if (!currentGeneratedVideoUrl) {
+        alert('No generated video is selected for upload.');
+        return;
+      }
+      const titleInput = prompt('Enter YouTube video title:', currentGeneratedTitle || 'AI Generated Short');
+      if (titleInput === null || !titleInput.trim()) return;
+      const descInput = prompt('Enter YouTube description (optional):', '');
+      if (descInput === null) return;
+      const privacyInput = prompt('Privacy setting (private, unlisted, or public):', 'private');
+      if (privacyInput === null) return;
+      const privacy = privacyInput.trim().toLowerCase();
+      if (!['private', 'unlisted', 'public'].includes(privacy)) {
+        alert('Invalid privacy setting. Choose private, unlisted, or public.');
+        return;
+      }
+      if (!confirm(`Confirm YouTube publication?\n\nFile: ${currentGeneratedVideoUrl}\nTitle: ${titleInput.trim()}\nPrivacy: ${privacy}`)) {
+        return;
+      }
       try {
         const res = await fetch('/api/youtube-upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: document.getElementById('resTitle').innerText })
+          body: JSON.stringify({
+            videoPath: currentGeneratedVideoUrl,
+            title: titleInput.trim(),
+            description: descInput,
+            privacy,
+            confirmed: true
+          })
         });
         const data = await res.json();
-        alert('YouTube Upload Status: ' + (data.output || 'Uploaded successfully!'));
+        if (data.ok) {
+          alert('YouTube Upload Success:\n' + (data.output || data.message || 'Uploaded!'));
+        } else {
+          alert('YouTube Upload Failed [' + (data.stage || 'error') + ']:\n' + (data.error || 'Unknown upload error'));
+        }
       } catch (e) {
-        alert('Upload failed: ' + e);
+        alert('Upload request failed: ' + e);
       }
     }
 
     // Settings Modal
     async function openSettings() {
+      pendingClearKeys.clear();
       document.getElementById('settingsModal').classList.add('active');
       try {
         const res = await fetch('/api/config');
         const cfg = await res.json();
-        if (cfg.colabEndpoint) document.getElementById('cfgColabUrl').value = cfg.colabEndpoint;
-        if (cfg.falKeyMasked) document.getElementById('cfgFalKey').placeholder = cfg.falKeyMasked;
-        if (cfg.replicateTokenMasked) document.getElementById('cfgReplicateToken').placeholder = cfg.replicateTokenMasked;
-        if (cfg.maiTokenKeyMasked) document.getElementById('cfgMaiToken').placeholder = cfg.maiTokenKeyMasked;
-        if (cfg.comfyKeyMasked) document.getElementById('cfgComfyKey').placeholder = cfg.comfyKeyMasked;
+        document.getElementById('cfgColabUrl').value = cfg.colabEndpoint || '';
+        document.getElementById('cfgFalKey').value = '';
+        document.getElementById('cfgReplicateToken').value = '';
+        document.getElementById('cfgMaiToken').value = '';
+        document.getElementById('cfgComfyKey').value = '';
+        document.getElementById('cfgFalKey').placeholder = cfg.falKeyMasked || 'fal_key_...';
+        document.getElementById('cfgReplicateToken').placeholder = cfg.replicateTokenMasked || 'r8_...';
+        document.getElementById('cfgMaiToken').placeholder = cfg.maiTokenKeyMasked || 'sk-easy-...';
+        document.getElementById('cfgComfyKey').placeholder = cfg.comfyKeyMasked || 'comfyui-...';
       } catch (e) {}
+    }
+
+    function clearConfigField(envKey, inputId, defaultPlaceholder) {
+      pendingClearKeys.add(envKey);
+      const el = document.getElementById(inputId);
+      if (el) {
+        el.value = '';
+        el.placeholder = defaultPlaceholder + ' (will be cleared on Save)';
+      }
     }
 
     function closeSettings() {
@@ -2089,11 +2207,14 @@
       const mai = document.getElementById('cfgMaiToken').value.trim();
       const comfy = document.getElementById('cfgComfyKey').value.trim();
 
-      if (colab) updates.COLAB_VIDEO_ENDPOINT = colab;
-      if (fal) updates.FAL_KEY = fal;
-      if (rep) updates.REPLICATE_API_TOKEN = rep;
-      if (mai) updates.MAITOKEN_API_KEY = mai;
-      if (comfy) updates.COMFY_API_KEY = comfy;
+      updates.COLAB_VIDEO_ENDPOINT = colab;
+      if (fal) { updates.FAL_KEY = fal; pendingClearKeys.delete('FAL_KEY'); }
+      if (rep) { updates.REPLICATE_API_TOKEN = rep; pendingClearKeys.delete('REPLICATE_API_TOKEN'); }
+      if (mai) { updates.MAITOKEN_API_KEY = mai; pendingClearKeys.delete('MAITOKEN_API_KEY'); }
+      if (comfy) { updates.COMFY_API_KEY = comfy; pendingClearKeys.delete('COMFY_API_KEY'); }
+      if (colab) { pendingClearKeys.delete('COLAB_VIDEO_ENDPOINT'); }
+
+      updates.clearKeys = Array.from(pendingClearKeys);
 
       try {
         const res = await fetch('/api/config', {
@@ -2102,6 +2223,7 @@
           body: JSON.stringify(updates)
         });
         const d = await res.json();
+        pendingClearKeys.clear();
         if (colab) {
           const catEl = document.getElementById('optCategory');
           if (catEl) catEl.value = 'cloud_gpu';

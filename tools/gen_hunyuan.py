@@ -26,18 +26,14 @@ import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import load_env_dict, redact_secrets, validate_media_file
+
 
 def load_env():
-    env = {}
-    p = ROOT / ".env"
-    if p.exists():
-        with open(p, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    env[k.strip()] = v.strip().strip('"').strip("'")
-    return {**env, **os.environ}
+    return load_env_dict()
 
 def parse_duration_from_prompt(prompt, default_dur=10.0):
     import re
@@ -57,7 +53,7 @@ def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16
     """Sends prompt to a running Google Colab / Kaggle / Cloud GPU tunnel instance (with async job polling)."""
     global LAST_CLOUD_ERROR
     LAST_CLOUD_ERROR = ""
-    print(f"Connecting to Cloud GPU endpoint at: {endpoint_url}...")
+    print("Connecting to Cloud GPU endpoint...")
     endpoint_url = endpoint_url.rstrip("/")
     api_url = f"{endpoint_url}/api/generate" if not endpoint_url.endswith("/api/generate") else endpoint_url
     base_url = endpoint_url[:-len("/api/generate")] if endpoint_url.endswith("/api/generate") else endpoint_url
@@ -98,28 +94,33 @@ def generate_via_colab_tunnel(prompt, out_path, endpoint_url, aspect_ratio="9:16
                         video_url = s_data["video_url"]
                         break
                     elif st == "failed":
-                        err_msg = s_data.get("error") or "Unknown error inside Kaggle job"
-                        LAST_CLOUD_ERROR = f"Kaggle GPU Error: {err_msg}"
-                        print(f"[Cloud GPU Job Failed] {err_msg}")
+                        err_msg = redact_secrets(s_data.get("error") or "Unknown error inside Kaggle job")
+                        LAST_CLOUD_ERROR = f"Cloud GPU Job Error: {err_msg}"
+                        sys.stderr.write(f"[Cloud GPU Job Failed] {err_msg}\n")
                         return False
                 except Exception as poll_err:
-                    print(f"[Poll retry] {poll_err}")
+                    print(f"[Poll retry] {redact_secrets(str(poll_err))}")
 
         if video_url:
             if video_url.startswith("/"):
                 video_url = f"{base_url}{video_url}"
-            print(f"Downloading video from Cloud GPU tunnel: {video_url}...")
+            print("Downloading video from Cloud GPU tunnel...")
             out_path.parent.mkdir(parents=True, exist_ok=True)
             dl_req = urllib.request.Request(video_url, headers={"User-Agent": "VideoAI/1.0"})
             with urllib.request.urlopen(dl_req, timeout=180) as dl_resp, open(out_path, "wb") as f_out:
                 f_out.write(dl_resp.read())
+            vcheck = validate_media_file(out_path, require_video=True, require_audio=False, check_decode=True)
+            if not vcheck.get("ok"):
+                LAST_CLOUD_ERROR = vcheck.get("error", "Downloaded video failed validation")
+                sys.stderr.write(f"[Cloud GPU Validation Error] {LAST_CLOUD_ERROR}\n")
+                return False
             print(f"✓ Video saved to: {out_path}")
             return True
         LAST_CLOUD_ERROR = "Cloud GPU did not return a video URL (timed out or returned empty)."
         return False
     except Exception as e:
-        LAST_CLOUD_ERROR = str(e)
-        print(f"[Cloud GPU Tunnel Error] {e}")
+        LAST_CLOUD_ERROR = redact_secrets(str(e))
+        sys.stderr.write(f"[Cloud GPU Tunnel Error] {LAST_CLOUD_ERROR}\n")
         return False
 
 def generate_via_replicate(prompt, out_path, token, aspect_ratio="9:16"):

@@ -6,19 +6,23 @@ Reads app manifests from freefield/apps/*/app.json, parses workflow graphs,
 monitors the Freefield server process on port 3005, and provides discovery.
 """
 
+import atexit
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 FREEFIELD_DIR = ROOT / "freefield"
 APPS_DIR = FREEFIELD_DIR / "apps"
+LOG_FILE = ROOT / "logs" / "freefield.log"
 PORT = 3005
 FREEFIELD_URL = f"http://127.0.0.1:{PORT}"
 FREEFIELD_PROCESS = None
+_LOG_HANDLE = None
 
 
 def is_freefield_running():
@@ -31,11 +35,51 @@ def is_freefield_running():
         return False
 
 
+def stop_freefield_server():
+    """Cleanly terminates the managed Freefield child process and closes log handles."""
+    global FREEFIELD_PROCESS, _LOG_HANDLE
+    if FREEFIELD_PROCESS is not None:
+        try:
+            if FREEFIELD_PROCESS.poll() is None:
+                FREEFIELD_PROCESS.terminate()
+                try:
+                    FREEFIELD_PROCESS.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    FREEFIELD_PROCESS.kill()
+        except Exception:
+            pass
+        FREEFIELD_PROCESS = None
+    if _LOG_HANDLE is not None:
+        try:
+            _LOG_HANDLE.close()
+        except Exception:
+            pass
+        _LOG_HANDLE = None
+
+
+atexit.register(stop_freefield_server)
+
+
 def start_freefield_server():
-    """Starts the Freefield Node.js server as a background process if not already running."""
-    global FREEFIELD_PROCESS
+    """Starts the Freefield Node.js server cleanly with file-backed logging and lifecycle tracking."""
+    global FREEFIELD_PROCESS, _LOG_HANDLE
     if is_freefield_running():
-        return {"ok": True, "url": FREEFIELD_URL, "status": "already_running"}
+        return {"ok": True, "url": FREEFIELD_URL, "status": "already_running", "log": str(LOG_FILE)}
+
+    if FREEFIELD_PROCESS is not None and FREEFIELD_PROCESS.poll() is None:
+        return {"ok": True, "url": FREEFIELD_URL, "status": "starting", "log": str(LOG_FILE)}
+
+    server_ts = FREEFIELD_DIR / "server" / "server.ts"
+    if not server_ts.exists():
+        return {"ok": False, "stage": "missing_dependency", "error": f"Freefield server entrypoint not found: {server_ts}"}
+
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if _LOG_HANDLE is not None:
+        try:
+            _LOG_HANDLE.close()
+        except Exception:
+            pass
+    _LOG_HANDLE = open(LOG_FILE, "a", encoding="utf-8", errors="replace")
 
     cmd = [
         "node",
@@ -48,13 +92,29 @@ def start_freefield_server():
         FREEFIELD_PROCESS = subprocess.Popen(
             cmd,
             cwd=str(FREEFIELD_DIR),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=_LOG_HANDLE,
+            stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
         )
-        return {"ok": True, "url": FREEFIELD_URL, "status": "started"}
+        time.sleep(0.8)
+        rc = FREEFIELD_PROCESS.poll()
+        if rc is not None:
+            tail = ""
+            try:
+                _LOG_HANDLE.flush()
+                tail = LOG_FILE.read_text(encoding="utf-8", errors="replace")[-1200:]
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "stage": "freefield_startup",
+                "error": f"Freefield server exited immediately (code {rc}). {tail}".strip(),
+            }
+        return {"ok": True, "url": FREEFIELD_URL, "status": "started", "pid": FREEFIELD_PROCESS.pid, "log": str(LOG_FILE)}
+    except FileNotFoundError:
+        return {"ok": False, "stage": "missing_dependency", "error": "Node.js executable not found on PATH."}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "stage": "freefield_startup", "error": str(e)}
 
 
 def get_freefield_catalog():

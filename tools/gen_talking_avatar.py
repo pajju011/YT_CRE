@@ -25,35 +25,30 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import load_env_dict, probe_media, redact_secrets, validate_image_file, validate_media_file
+
+LAST_AVATAR_ERROR = ""
+
 
 def load_env():
-    env = {}
-    p = ROOT / ".env"
-    if p.exists():
-        with open(p, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    env[k.strip()] = v.strip().strip('"').strip("'")
-    return {**env, **os.environ}
+    return load_env_dict()
+
 
 def get_audio_duration(audio_path):
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(audio_path)
-    ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        return float(res.stdout.strip())
-    except Exception:
-        return 15.0
+    info = probe_media(Path(audio_path))
+    if not info.get("ok") or info.get("duration", 0) <= 0:
+        raise RuntimeError(info.get("error", f"Failed to probe audio duration for {audio_path}"))
+    return float(info["duration"])
+
 
 def animate_via_colab_tunnel(image_path, audio_path, out_path, endpoint_url):
-    """Sends image and audio to LivePortrait running inside Google Colab."""
-    print(f"Connecting to LivePortrait on Colab Tunnel: {endpoint_url}...")
+    """Sends image and audio to LivePortrait running inside Cloud GPU."""
+    global LAST_AVATAR_ERROR
+    LAST_AVATAR_ERROR = ""
+    print("Connecting to LivePortrait on Cloud GPU tunnel...")
     endpoint_url = endpoint_url.rstrip("/")
     api_url = f"{endpoint_url}/api/animate-portrait" if not endpoint_url.endswith("/api/animate-portrait") else endpoint_url
 
@@ -82,30 +77,55 @@ def animate_via_colab_tunnel(image_path, audio_path, out_path, endpoint_url):
             if video_url:
                 if video_url.startswith("/"):
                     video_url = f"{endpoint_url}{video_url}"
-                print(f"Downloading talking avatar from Colab: {video_url}...")
+                print("Downloading talking avatar from Cloud GPU...")
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 urllib.request.urlretrieve(video_url, str(out_path))
+                vcheck = validate_media_file(out_path, require_video=True, require_audio=False, check_decode=True)
+                if not vcheck.get("ok"):
+                    LAST_AVATAR_ERROR = vcheck.get("error", "Downloaded talking avatar failed validation")
+                    return False
                 print(f"✓ Talking avatar saved to: {out_path}")
                 return True
-    except Exception as e:
-        print(f"[Colab LivePortrait Error] {e}")
+            LAST_AVATAR_ERROR = "Cloud talking-head endpoint did not return a video_url."
+            return False
+    except urllib.error.HTTPError as e:
+        body = redact_secrets(e.read().decode("utf-8", errors="replace")[:400])
+        LAST_AVATAR_ERROR = f"HTTP {e.code} from talking-head endpoint (/api/animate-portrait): {body}"
+        sys.stderr.write(f"[Colab LivePortrait Error] {LAST_AVATAR_ERROR}\n")
         return False
+    except Exception as e:
+        LAST_AVATAR_ERROR = redact_secrets(str(e))
+        sys.stderr.write(f"[Colab LivePortrait Error] {LAST_AVATAR_ERROR}\n")
+        return False
+
 
 def generate_local_animated_portrait(image_path, audio_path, out_path):
     """
     Local High-Speed Portrait Animator using dynamic FFmpeg motion curves:
     Creates breathing, micro-zoom, eye-level pan, and subtle head tilts in 1080x1920 (9:16).
     """
-    print(f"Generating local animated avatar from: {image_path.name}...")
-    duration = get_audio_duration(audio_path)
+    global LAST_AVATAR_ERROR
+    LAST_AVATAR_ERROR = ""
+    img_check = validate_image_file(image_path)
+    if not img_check.get("ok"):
+        LAST_AVATAR_ERROR = img_check.get("error", "Invalid portrait image")
+        sys.stderr.write(f"[gen_talking_avatar] {LAST_AVATAR_ERROR}\n")
+        return False
+
+    try:
+        duration = get_audio_duration(audio_path)
+    except Exception as e:
+        LAST_AVATAR_ERROR = str(e)
+        sys.stderr.write(f"[gen_talking_avatar] {LAST_AVATAR_ERROR}\n")
+        return False
+
+    print(f"Generating local animated avatar from: {image_path.name} ({duration:.2f}s)...")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Dynamic subtle breathing zoom (1.0 to 1.05) and micro-pan
-    # scale & crop to 1080x1920
     filter_complex = (
         f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
         f"crop=1080:1920:(in_w-1080)/2:(in_h-1920)/2,"
-        f"zoompan=z='min(zoom+0.0003,1.06)':d={int(duration*30)}:x='iw/2-(iw/zoom/2)+sin(in/15)*4':y='ih/2-(ih/zoom/2)+cos(in/20)*3':s=1080x1920:fps=30[v]"
+        f"zoompan=z='min(zoom+0.0003,1.06)':d={max(1, int(duration*30))}:x='iw/2-(iw/zoom/2)+sin(in/15)*4':y='ih/2-(ih/zoom/2)+cos(in/20)*3':s=1080x1920:fps=30[v]"
     )
 
     cmd = [
@@ -121,49 +141,59 @@ def generate_local_animated_portrait(image_path, audio_path, out_path):
         "-crf", "20",
         "-c:a", "aac",
         "-b:a", "192k",
-        "-t", str(duration),
+        "-t", f"{duration:.3f}",
         "-pix_fmt", "yuv420p",
         str(out_path)
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode == 0 and out_path.exists():
-        print(f"✓ Animated talking avatar generated: {out_path}")
-        return True
-    else:
-        print(f"FFmpeg avatar generation error:\n{res.stderr}")
+        vcheck = validate_media_file(out_path, require_video=True, require_audio=True, min_duration=max(0.2, duration * 0.8))
+        if vcheck.get("ok"):
+            print(f"✓ Animated talking avatar generated: {out_path}")
+            return True
+        LAST_AVATAR_ERROR = vcheck.get("error", "Animated avatar validation failed")
+        sys.stderr.write(f"[gen_talking_avatar] {LAST_AVATAR_ERROR}\n")
         return False
+    else:
+        LAST_AVATAR_ERROR = redact_secrets(res.stderr or res.stdout or "FFmpeg avatar generation failed")
+        sys.stderr.write(f"FFmpeg avatar generation error:\n{LAST_AVATAR_ERROR}\n")
+        return False
+
 
 def main():
     parser = argparse.ArgumentParser(description="Talking Head Avatar Generator")
     parser.add_argument("--image", required=True, help="Portrait photo (PNG/JPG)")
     parser.add_argument("--audio", required=True, help="Spoken voice audio (WAV/MP3)")
     parser.add_argument("--out", default="output/talking_avatar.mp4", help="Output MP4 file")
+    parser.add_argument("--allow-local-fallback", action="store_true", help="Explicitly allow local FFmpeg motion if remote LivePortrait fails")
     args = parser.parse_args()
 
     image_path = Path(args.image).resolve()
     audio_path = Path(args.audio).resolve()
     out_path = Path(args.out).resolve()
 
-    if not image_path.exists():
-        print(f"Error: Portrait image not found: {image_path}")
+    img_check = validate_image_file(image_path)
+    if not img_check.get("ok"):
+        sys.stderr.write(f"Error: {img_check.get('error')}\n")
         sys.exit(1)
     if not audio_path.exists():
-        print(f"Error: Audio track not found: {audio_path}")
+        sys.stderr.write(f"Error: Audio track not found: {audio_path}\n")
         sys.exit(1)
 
     env = load_env()
-    colab_endpoint = env.get("TALKING_HEAD_ENDPOINT") or env.get("COLAB_VIDEO_ENDPOINT")
+    talking_endpoint = env.get("TALKING_HEAD_ENDPOINT", "").strip()
 
-    success = False
-    if colab_endpoint:
-        success = animate_via_colab_tunnel(image_path, audio_path, out_path, colab_endpoint)
-
-    if not success:
-        # Fall back to high-speed local animated portrait
+    if talking_endpoint:
+        success = animate_via_colab_tunnel(image_path, audio_path, out_path, talking_endpoint)
+        if not success and args.allow_local_fallback:
+            print("[gen_talking_avatar] Remote talking-head failed; running explicit local portrait mode...")
+            success = generate_local_animated_portrait(image_path, audio_path, out_path)
+    else:
         success = generate_local_animated_portrait(image_path, audio_path, out_path)
 
     if not success:
+        sys.stderr.write(f"[gen_talking_avatar] Failed: {LAST_AVATAR_ERROR}\n")
         sys.exit(1)
 
 if __name__ == "__main__":

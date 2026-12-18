@@ -124,16 +124,36 @@ def build_storyboard(
         visual_prompt = char_engine.get_scene_prompt(action, scene_index=idx)
         seed = char_engine.get_scene_seed(scene_index=idx)
 
-        # 2. Generate Scene Still Image
+        # 2. Generate Scene Still Image (fail loudly on error)
+        import tools.gen_scene_images as gsi
+        from tools.pipeline_utils import validate_image_file
         print(f"\n[Scene {idx}/{len(beats)}] Generating still...")
-        img_ok = generate_scene_image(visual_prompt, img_path, seed=seed, width=512, height=910)
+        img_ok = gsi.generate_scene_image(visual_prompt, img_path, seed=seed, width=512, height=910)
+        if not img_ok or not img_path.exists():
+            err_msg = gsi.LAST_IMAGE_ERROR or f"Image generation failed for scene {idx}"
+            return {
+                "ok": False,
+                "stage": "image_generation",
+                "error": f"Storyboard failed at scene {idx} image_generation: {err_msg}",
+            }
+        img_valid = validate_image_file(img_path)
+        if not img_valid.get("ok"):
+            return {
+                "ok": False,
+                "stage": "image_generation",
+                "error": f"Storyboard scene {idx} produced invalid image: {img_valid.get('error')}",
+            }
 
         # 3. Animate Scene into 1080x1920 MP4 clip
         print(f"[Scene {idx}/{len(beats)}] Animating camera [{motion}]...")
         clip_ok = animate_scene_still(img_path, clip_path, motion=motion, duration=duration)
-
-        if clip_ok:
-            clip_paths.append(clip_path)
+        if not clip_ok or not clip_path.exists():
+            return {
+                "ok": False,
+                "stage": "video_generation",
+                "error": f"Storyboard failed while animating scene {idx} ({motion}).",
+            }
+        clip_paths.append(clip_path)
 
         narration = beat.get("narration", beat.get("text", ""))
         vo_items.append({
@@ -159,6 +179,21 @@ def build_storyboard(
     stitched_video = output_dir / "storyboard_raw.mp4"
     print(f"\n🎬 Stitching {len(clip_paths)} scene clips into {stitched_video.name}...")
     stitch_ok = stitch_scene_clips(clip_paths, stitched_video)
+    if not stitch_ok or not stitched_video.exists():
+        return {
+            "ok": False,
+            "stage": "ffmpeg_compositing",
+            "error": "Storyboard failed while stitching scene clips with FFmpeg.",
+        }
+
+    from tools.pipeline_utils import validate_media_file
+    stitched_check = validate_media_file(stitched_video, require_video=True, require_audio=False, min_duration=max(0.5, current_time * 0.5))
+    if not stitched_check.get("ok"):
+        return {
+            "ok": False,
+            "stage": "media_validation",
+            "error": f"Storyboard output validation failed: {stitched_check.get('error')}",
+        }
 
     # 5. Save beats.json
     beats_file = project_dir / "beats.json"

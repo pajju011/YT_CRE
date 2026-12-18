@@ -52,7 +52,13 @@ def animate_scene_still(image_path: Path, out_clip_path: Path, motion: str = "zo
     out_clip_path.parent.mkdir(parents=True, exist_ok=True)
 
     if not image_path.exists():
-        print(f"Error: Scene image not found: {image_path}")
+        sys.stderr.write(f"[animate_scenes] Error: Scene image not found: {image_path}\n")
+        return False
+
+    from tools.pipeline_utils import redact_secrets, validate_image_file, validate_media_file
+    img_check = validate_image_file(image_path)
+    if not img_check.get("ok"):
+        sys.stderr.write(f"[animate_scenes] Invalid scene image: {img_check.get('error')}\n")
         return False
 
     preset = MOTION_PRESETS.get(motion, MOTION_PRESETS["zoom_in"])
@@ -79,12 +85,16 @@ def animate_scene_still(image_path: Path, out_clip_path: Path, motion: str = "zo
         str(out_clip_path)
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode == 0 and out_clip_path.exists():
-        print(f"✓ Scene clip animated [{motion}]: {out_clip_path.name} ({duration}s)")
-        return True
+        vcheck = validate_media_file(out_clip_path, require_video=True, require_audio=False, min_duration=max(0.2, duration * 0.5))
+        if vcheck.get("ok"):
+            print(f"✓ Scene clip animated [{motion}]: {out_clip_path.name} ({duration}s)")
+            return True
+        sys.stderr.write(f"[animate_scenes] Validation failed: {vcheck.get('error')}\n")
+        return False
     else:
-        print(f"[FFmpeg animation error] {res.stderr}")
+        sys.stderr.write(f"[FFmpeg animation error] {redact_secrets(res.stderr or res.stdout)}\n")
         return False
 
 def stitch_scene_clips(clip_paths: List[Path], out_video_path: Path, transition_dur: float = 0.3) -> bool:

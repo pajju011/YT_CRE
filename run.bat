@@ -71,7 +71,7 @@ if "%choice%"=="1" (
 )
 if "%choice%"=="2" goto opt_freefield
 if "%choice%"=="3" (
-    "%PY_CMD%" tools/test_kokoro.py
+    "%PY_CMD%" test_kokoro.py
     pause
     goto menu
 )

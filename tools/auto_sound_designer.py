@@ -98,18 +98,12 @@ def get_available_sfx():
 
 
 def get_media_duration(file_path):
-    """Probes exact duration in seconds using ffprobe."""
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(file_path)
-    ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        return float(res.stdout.strip())
-    except Exception:
-        return 30.0
+    """Probes exact duration in seconds using ffprobe; raises RuntimeError on failure."""
+    from tools.pipeline_utils import probe_media
+    info = probe_media(Path(file_path))
+    if not info.get("ok") or info.get("duration", 0.0) <= 0.0:
+        raise RuntimeError(info.get("error", f"Failed to probe media duration: {file_path}"))
+    return float(info["duration"])
 
 
 def design_sfx_cues(beats_data, total_duration=None):
@@ -266,17 +260,11 @@ def render_sfx_bus(cues, total_duration, out_wav_path):
     ])
 
     print(f"[auto_sound_designer] Mixing {valid_cues_count} SFX cues into {out_path} ({total_dur:.1f}s)...")
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        sys.stderr.write(f"[auto_sound_designer] FFmpeg SFX bus mixing error:\n{res.stderr}\n")
-        # Fallback to silent
-        subprocess.run([
-            "ffmpeg", "-y", "-f", "lavfi",
-            "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-            "-t", f"{total_dur:.3f}",
-            "-c:a", "pcm_s16le",
-            str(out_path)
-        ], capture_output=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0 or not out_path.exists():
+        from tools.pipeline_utils import redact_secrets
+        err = redact_secrets(res.stderr or res.stdout or f"exit code {res.returncode}")
+        raise RuntimeError(f"FFmpeg SFX bus mixing failed: {err}")
 
     print(f"✓ SFX bus ready: {out_path}")
     return out_path
