@@ -15,6 +15,12 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import configure_utf8_io, utf8_subprocess_env
+
+configure_utf8_io()
 
 # Popular curated voices mapping
 CURATED_VOICES = {
@@ -139,7 +145,7 @@ async def generate_edge_tts(text, voice, out_audio_path, out_timings_path=None, 
             "-ac", "1",
             str(out_audio_path)
         ]
-        res = subprocess.run(cmd_conv, capture_output=True, text=True)
+        res = subprocess.run(cmd_conv, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if raw_mp3_path.exists():
             try:
                 raw_mp3_path.unlink()
@@ -153,8 +159,8 @@ async def generate_edge_tts(text, voice, out_audio_path, out_timings_path=None, 
         with open(out_timings_path, "w", encoding="utf-8") as f_json:
             json.dump(words, f_json, indent=2, ensure_ascii=False)
             
-    print(f"✓ Multi-language voice saved: {out_audio_path}")
-    print(f"✓ Word timestamps captured: {len(words)} words")
+    print(f"[OK] Multi-language voice saved: {out_audio_path}")
+    print(f"[OK] Word timestamps captured: {len(words)} words")
     return True
 
 def get_curated_voices():

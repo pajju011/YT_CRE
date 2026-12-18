@@ -45,6 +45,27 @@ client_secrets.json
 token.json
 
 media/uploads/
+shorts/jobs/
+shorts/faceswap-results/
+logs/
+
+# keep new/generated video, audio, and image assets out of Git/GitHub
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+*.mp3
+*.ogg
+*.flac
+*.m4a
+*.aac
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.bmp
 
 # freefield studio
 freefield/

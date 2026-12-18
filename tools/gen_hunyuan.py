@@ -29,7 +29,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.pipeline_utils import load_env_dict, redact_secrets, validate_media_file
+from tools.pipeline_utils import configure_utf8_io, load_env_dict, redact_secrets, validate_media_file
+
+configure_utf8_io()
 
 
 def load_env():
@@ -122,7 +124,7 @@ def generate_via_replicate(prompt, out_path, token, aspect_ratio="9:16"):
                 if not vcheck.get("ok"):
                     sys.stderr.write(f"Downloaded Replicate video invalid: {vcheck.get('error')}\n")
                     return False
-                print(f"✓ Video saved to: {out_path}")
+                print(f"[OK] Video saved to: {out_path}")
                 return True
             elif status in ("failed", "canceled"):
                 print(f"Generation failed: {redact_secrets(str(status_data.get('error')))}")
@@ -179,7 +181,7 @@ def generate_via_fal(prompt, out_path, key, aspect_ratio="9:16"):
                         if not vcheck.get("ok"):
                             sys.stderr.write(f"Downloaded Fal video invalid: {vcheck.get('error')}\n")
                             return False
-                        print(f"✓ Video saved to: {out_path}")
+                        print(f"[OK] Video saved to: {out_path}")
                         return True
             elif status in ("FAILED", "ERROR"):
                 print("Generation failed on Fal.ai")
@@ -215,7 +217,7 @@ def main():
             print("=" * 60)
             print("Tencent HunyuanVideo (13B Parameters)")
             print("=" * 60)
-            print("Notice: Running HunyuanVideo requires 14GB–45GB VRAM (your GPU has 4GB VRAM).")
+            print("Notice: Running HunyuanVideo requires 14GB-45GB VRAM (your GPU has 4GB VRAM).")
             print("To generate on free Cloud GPU: follow CLOUD_GPU_SETUP.md")
             print("=" * 60)
             sys.exit(1)

@@ -22,7 +22,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.pipeline_utils import probe_media, redact_secrets
+from tools.pipeline_utils import configure_utf8_io, probe_media, redact_secrets, utf8_subprocess_env
+
+configure_utf8_io()
 
 MUSIC_CATALOG_PATH = ROOT / "media" / "library" / "music" / "catalog.json"
 MUSIC_CLIPS_DIR = ROOT / "media" / "library" / "music" / "clips"
@@ -119,12 +121,12 @@ def mix_voice_and_music(voice_wav, bed_id, out_audio_path, bed_gain_db=-12.0, du
     ]
 
     print(f"[audio_ducker] Mixing music bed '{bed_id}' (gain={bed_gain_db}dB, duck={duck_db}dB) with voice ({voice_dur:.1f}s)...")
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0 or not out_path.exists():
         err = redact_secrets(res.stderr or res.stdout or f"exit code {res.returncode}")
         raise RuntimeError(f"FFmpeg music ducking failed: {err}")
 
-    print(f"✓ Master ducked audio ready: {out_path}")
+    print(f"[OK] Master ducked audio ready: {out_path}")
     return out_path
 
 
@@ -143,7 +145,7 @@ def main():
         beds = get_available_music_beds()
         print(f"Available Music Beds ({len(beds)}):")
         for b in beds:
-            print(f"  • {b.get('id', '')}: {b.get('category', 'bed')} - {b.get('tags', [])}")
+            print(f"  * {b.get('id', '')}: {b.get('category', 'bed')} - {b.get('tags', [])}")
         return
 
     if not args.voice or not args.out:

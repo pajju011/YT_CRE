@@ -26,6 +26,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.pipeline_utils import configure_utf8_io, redact_secrets, utf8_subprocess_env, validate_media_file
+
+configure_utf8_io()
+
 # -----------------------------------------------------------------------------
 # FREEFIELD 33 CAMERA MOVES CATALOG
 # -----------------------------------------------------------------------------
@@ -387,17 +391,15 @@ def render_cinema_motion_clip(
     ]
 
     print(f"[cinema_studio] Rendering camera move '{move_info['name']}' ({duration:.1f}s)...")
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode == 0 and out_clip_path.exists():
-        from tools.pipeline_utils import validate_media_file
         vcheck = validate_media_file(out_clip_path, require_video=True, require_audio=False, min_duration=max(0.2, duration * 0.5))
         if vcheck.get("ok"):
-            print(f"✓ Cinema camera clip ready: {out_clip_path.name}")
+            print(f"[OK] Cinema camera clip ready: {out_clip_path.name}")
             return True
         sys.stderr.write(f"[cinema_studio] Invalid output clip: {vcheck.get('error')}\n")
         return False
     else:
-        from tools.pipeline_utils import redact_secrets
         err = redact_secrets(res.stderr or res.stdout or "Unknown FFmpeg error")
         sys.stderr.write(f"[cinema_studio] FFmpeg camera motion error:\n{err}\n")
         return False

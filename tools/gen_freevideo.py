@@ -44,7 +44,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.cloud_gpu_client import generate_clip
-from tools.pipeline_utils import load_env_dict, redact_secrets, validate_media_file
+from tools.pipeline_utils import configure_utf8_io, load_env_dict, redact_secrets, utf8_subprocess_env, validate_media_file
+
+configure_utf8_io()
 
 LAST_FREEVIDEO_ERROR = ""
 
@@ -82,9 +84,9 @@ def generate_via_local_freevideo(prompt, out_path, local_bin):
         "--offload", "true"
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0 and out_path.exists():
-            print(f"✓ FreeVideo generated local video: {out_path}")
+            print(f"[OK] FreeVideo generated local video: {out_path}")
             return True
         else:
             print(f"FreeVideo execution failed: {res.stderr}")
@@ -141,7 +143,7 @@ def generate_via_fal_minimax(prompt, out_path, key):
                         if not vcheck.get("ok"):
                             sys.stderr.write(f"Downloaded Fal video invalid: {vcheck.get('error')}\n")
                             return False
-                        print(f"✓ Video saved to: {out_path}")
+                        print(f"[OK] Video saved to: {out_path}")
                         return True
             elif status in ("FAILED", "ERROR"):
                 print("Generation failed on Fal MiniMax")

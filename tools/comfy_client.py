@@ -21,7 +21,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.pipeline_utils import load_env_dict, redact_secrets, validate_media_file
+from tools.pipeline_utils import configure_utf8_io, load_env_dict, redact_secrets, validate_media_file
+
+configure_utf8_io()
 
 
 def load_env() -> Dict[str, str]:
@@ -149,7 +151,7 @@ def generate_video(
                 vcheck = validate_media_file(out_path, require_video=True, require_audio=False, check_decode=True)
                 if not vcheck.get("ok"):
                     return {"ok": False, "error": f"Comfy Router video failed validation: {vcheck.get('error')}"}
-                print(f"✓ Video saved to: {out_path}")
+                print(f"[OK] Video saved to: {out_path}")
                 return {"ok": True, "out_path": str(out_path), "video_url": video_url}
             else:
                 return {"ok": False, "error": "Comfy Router queued the task but returned no downloadable video URL."}

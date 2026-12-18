@@ -6,6 +6,12 @@ import sys
 import soundfile as sf
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import configure_utf8_io
+
+configure_utf8_io()
 
 parser = argparse.ArgumentParser(description="Update captions from Kokoro audio")
 parser.add_argument("--project", default="shorts/short-2-math", help="Project relative path")
@@ -67,5 +73,5 @@ for line in lines:
 content += "];\n"
 OUTPUT.write_text(content, encoding="utf-8")
 
-print(f"✓ Kokoro caption timings generated for {shot_dir_name}!")
+print(f"[OK] Kokoro caption timings generated for {shot_dir_name}!")
 print("Updated:", OUTPUT)

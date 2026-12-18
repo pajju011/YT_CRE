@@ -24,6 +24,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.pipeline_utils import configure_utf8_io, utf8_subprocess_env
+
+configure_utf8_io()
+
 from tools.face_swap_engine import get_face_roi, transfer_color_reinhard
 
 
@@ -156,7 +160,7 @@ def swap_face_in_video(
         "-shortest",
         str(out_video_path)
     ]
-    res = subprocess.run(cmd_mux, capture_output=True, text=True)
+    res = subprocess.run(cmd_mux, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     if temp_video.exists():
         try:
@@ -165,7 +169,7 @@ def swap_face_in_video(
             pass
 
     if res.returncode == 0 and out_video_path.exists():
-        print(f"✓ Video Face Swap Complete: {out_video_path}")
+        print(f"[OK] Video Face Swap Complete: {out_video_path}")
         return {
             "ok": True,
             "output_path": str(out_video_path),

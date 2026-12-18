@@ -17,6 +17,12 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import configure_utf8_io, redact_secrets, utf8_subprocess_env
+
+configure_utf8_io()
 SFX_CATALOG_PATH = ROOT / "media" / "library" / "sfx" / "catalog.json"
 SFX_CLIPS_DIR = ROOT / "media" / "library" / "sfx" / "clips"
 
@@ -192,7 +198,7 @@ def render_sfx_bus(cues, total_duration, out_wav_path):
             "-c:a", "pcm_s16le",
             str(out_path)
         ]
-        subprocess.run(cmd_silent, capture_output=True, check=True)
+        subprocess.run(cmd_silent, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
         return out_path
 
     sfx_catalog = get_available_sfx()
@@ -242,7 +248,7 @@ def render_sfx_bus(cues, total_duration, out_wav_path):
             "-t", f"{total_dur:.3f}",
             "-c:a", "pcm_s16le",
             str(out_path)
-        ], capture_output=True, check=True)
+        ], env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
         return out_path
 
     # Mix inputs together
@@ -260,13 +266,12 @@ def render_sfx_bus(cues, total_duration, out_wav_path):
     ])
 
     print(f"[auto_sound_designer] Mixing {valid_cues_count} SFX cues into {out_path} ({total_dur:.1f}s)...")
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0 or not out_path.exists():
-        from tools.pipeline_utils import redact_secrets
         err = redact_secrets(res.stderr or res.stdout or f"exit code {res.returncode}")
         raise RuntimeError(f"FFmpeg SFX bus mixing failed: {err}")
 
-    print(f"✓ SFX bus ready: {out_path}")
+    print(f"[OK] SFX bus ready: {out_path}")
     return out_path
 
 
@@ -301,7 +306,7 @@ def main():
         sfx = get_available_sfx()
         print(f"Available Sound Effects ({len(sfx)}):")
         for k, v in sorted(sfx.items()):
-            print(f"  • {k:<20} {v.get('category', 'sfx'):<15}")
+            print(f"  * {k:<20} {v.get('category', 'sfx'):<15}")
         return
 
     if not args.out:

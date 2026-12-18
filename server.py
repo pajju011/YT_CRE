@@ -21,13 +21,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.pipeline_utils import (
+    configure_utf8_io,
     load_env_dict,
     redact_secrets,
     run_subprocess_safe,
     save_env_dict,
+    utf8_subprocess_env,
     validate_image_file,
     validate_media_file,
 )
+
+configure_utf8_io()
 
 PORT = 5000
 STUDIO_PROCESS = None
@@ -743,7 +747,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
 
         rel_proj = str(pdir.relative_to(ROOT)).replace("\\", "/")
         cmd = [sys.executable, str(ROOT / "tools" / "gen_voice_kokoro.py"), "--project", rel_proj, "--voice", voice, "--speed", str(speed)]
-        res = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+        res = subprocess.run(cmd, cwd=str(ROOT), env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
             self.send_json({"ok": True, "message": "Voice generated successfully"})
         else:
@@ -758,7 +762,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
 
         rel_proj = str(pdir.relative_to(ROOT)).replace("\\", "/")
         cmd = [sys.executable, str(ROOT / "tools" / "update_kokoro_captions.py"), "--project", rel_proj]
-        res = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+        res = subprocess.run(cmd, cwd=str(ROOT), env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
             self.send_json({"ok": True, "message": "Captions synced into vo.gen.ts"})
         else:
@@ -776,7 +780,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         if comp_id:
             render_args.extend(["--", comp_id])
 
-        res = subprocess.run(render_args, cwd=str(remotion_dir), capture_output=True, text=True)
+        res = subprocess.run(render_args, cwd=str(remotion_dir), env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
             self.send_json({"ok": True, "message": "Render completed", "output": res.stdout})
         else:
@@ -791,7 +795,7 @@ class StudioRequestHandler(http.server.BaseHTTPRequestHandler):
 
         rel_proj = str(pdir.relative_to(ROOT)).replace("\\", "/")
         cmd = [sys.executable, str(ROOT / "tools" / "mix_sfx.py"), rel_proj]
-        res = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+        res = subprocess.run(cmd, cwd=str(ROOT), env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
             self.send_json({"ok": True, "message": "SFX mixed successfully", "output": res.stdout})
         else:
@@ -1361,14 +1365,14 @@ def run_server():
     server_address = ("127.0.0.1", PORT)
     httpd = http.server.ThreadingHTTPServer(server_address, StudioRequestHandler)
     print("=" * 60)
-    print(f"🎬 VideoGenerator Web Studio running at: http://localhost:{PORT}")
+    print(f"[VideoGenerator] Web Studio running at: http://localhost:{PORT}")
     print("=" * 60)
     print("Supported AI Video Cores:")
-    print("  • Tencent HunyuanVideo (13B)")
-    print("  • FlashML FreeVideo (MiniMax H3)")
-    print("  • Meituan LongCat-Video (13.6B)")
-    print("  • Kokoro Local Neural TTS")
-    print("  • Remotion Kinetic Programmatic Shorts")
+    print("  * Tencent HunyuanVideo (13B)")
+    print("  * FlashML FreeVideo (MiniMax H3)")
+    print("  * Meituan LongCat-Video (13.6B)")
+    print("  * Kokoro Local Neural TTS")
+    print("  * Remotion Kinetic Programmatic Shorts")
     print("=" * 60)
     print("Open your browser and navigate to http://localhost:5000\n")
     try:

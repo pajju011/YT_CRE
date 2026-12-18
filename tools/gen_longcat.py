@@ -29,7 +29,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.cloud_gpu_client import generate_clip
-from tools.pipeline_utils import load_env_dict, redact_secrets, validate_media_file
+from tools.pipeline_utils import configure_utf8_io, load_env_dict, redact_secrets, validate_media_file
+
+configure_utf8_io()
 
 LAST_LONGCAT_ERROR = ""
 
@@ -77,7 +79,7 @@ def generate_via_hf_spaces(prompt, out_path, aspect_ratio="9:16"):
                 if res_url:
                     out_path.parent.mkdir(parents=True, exist_ok=True)
                     urllib.request.urlretrieve(res_url, str(out_path))
-                    print(f"✓ Video saved to: {out_path}")
+                    print(f"[OK] Video saved to: {out_path}")
                     return True
     except Exception as e:
         print(f"[HF Space Error] {e}")
@@ -105,7 +107,7 @@ def main():
             print("=" * 60)
             print("Meituan LongCat-Video (13.6B Parameters)")
             print("=" * 60)
-            print("Notice: LongCat-Video requires 16GB–40GB VRAM (your GPU has 4GB VRAM).")
+            print("Notice: LongCat-Video requires 16GB-40GB VRAM (your GPU has 4GB VRAM).")
             print("To generate on free Cloud GPU: follow CLOUD_GPU_SETUP.md")
             print("=" * 60)
             sys.exit(1)

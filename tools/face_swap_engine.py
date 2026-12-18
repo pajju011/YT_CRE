@@ -27,6 +27,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.pipeline_utils import configure_utf8_io
+
+configure_utf8_io()
+
 YUNET_MODEL_PATH = ROOT / "models" / "face_detection_yunet_2023mar.onnx"
 _YUNET_DETECTOR = None
 

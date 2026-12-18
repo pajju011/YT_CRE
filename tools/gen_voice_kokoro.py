@@ -8,6 +8,12 @@ import soundfile as sf
 from kokoro_onnx import Kokoro
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import configure_utf8_io
+
+configure_utf8_io()
 
 parser = argparse.ArgumentParser(description="Kokoro ONNX Voice Generator")
 parser.add_argument("--project", default="shorts/short-2-math", help="Project relative path")
@@ -118,5 +124,5 @@ if args.timings:
     t_path.parent.mkdir(parents=True, exist_ok=True)
     t_path.write_text(json.dumps(word_timings, indent=2, ensure_ascii=False), encoding="utf-8")
 
-print("\n✓ Kokoro narration generated successfully!")
+print("\n[OK] Kokoro narration generated successfully!")
 print("Output:", output)

@@ -19,7 +19,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.pipeline_utils import redact_secrets, validate_image_file
+from tools.pipeline_utils import configure_utf8_io, redact_secrets, validate_image_file
+
+configure_utf8_io()
 
 LAST_IMAGE_ERROR = ""
 
@@ -57,7 +59,7 @@ def generate_scene_image(prompt: str, out_path: Path, seed: int = 42, width: int
                 check = validate_image_file(tmp_path)
                 if check.get("ok"):
                     tmp_path.replace(out_path)
-                    print(f"✓ Scene image saved: {out_path} ({len(data)} bytes)")
+                    print(f"[OK] Scene image saved: {out_path} ({len(data)} bytes)")
                     return True
                 last_err = check.get("error", "Invalid image data returned")
                 tmp_path.unlink(missing_ok=True)
@@ -74,7 +76,7 @@ def generate_scene_image(prompt: str, out_path: Path, seed: int = 42, width: int
                         check = validate_image_file(tmp_path)
                         if check.get("ok"):
                             tmp_path.replace(out_path)
-                            print(f"✓ Fallback scene image saved: {out_path}")
+                            print(f"[OK] Fallback scene image saved: {out_path}")
                             return True
                         last_err = check.get("error", "Invalid fallback image data")
                         tmp_path.unlink(missing_ok=True)

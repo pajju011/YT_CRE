@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.pipeline_utils import redact_secrets, validate_media_file
+from tools.pipeline_utils import configure_utf8_io, redact_secrets, validate_media_file
+
+configure_utf8_io()
 
 TOKEN = ROOT / "token.json"
 ALLOWED_PRIVACY = ("private", "unlisted", "public")

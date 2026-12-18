@@ -135,7 +135,7 @@ def normalize_to_mp3(wav_path, mp3_path):
 def probe(path, entries):
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", f"format={entries}", "-of", "csv=p=0", path],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
     )
     return out.stdout.strip()
 

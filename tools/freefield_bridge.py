@@ -16,6 +16,12 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import configure_utf8_io, utf8_subprocess_env
+
+configure_utf8_io()
 FREEFIELD_DIR = ROOT / "freefield"
 APPS_DIR = FREEFIELD_DIR / "apps"
 LOG_FILE = ROOT / "logs" / "freefield.log"
@@ -92,6 +98,7 @@ def start_freefield_server():
         FREEFIELD_PROCESS = subprocess.Popen(
             cmd,
             cwd=str(FREEFIELD_DIR),
+            env=utf8_subprocess_env(),
             stdout=_LOG_HANDLE,
             stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
@@ -164,5 +171,5 @@ if __name__ == "__main__":
     apps = get_freefield_catalog()
     print(f"Discovered {len(apps)} Freefield Apps:")
     for a in apps[:10]:
-        print(f"  • [{a['category']}] {a['id']}: {a['title']} ({len(a['models'])} models)")
+        print(f"  * [{a['category']}] {a['id']}: {a['title']} ({len(a['models'])} models)")
     print(f"Server running: {is_freefield_running()}")

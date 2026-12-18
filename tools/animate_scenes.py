@@ -15,6 +15,12 @@ import sys
 from typing import List, Dict, Any
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.pipeline_utils import configure_utf8_io, redact_secrets, utf8_subprocess_env, validate_media_file
+
+configure_utf8_io()
 
 MOTION_PRESETS = {
     "zoom_in": {
@@ -85,11 +91,11 @@ def animate_scene_still(image_path: Path, out_clip_path: Path, motion: str = "zo
         str(out_clip_path)
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode == 0 and out_clip_path.exists():
         vcheck = validate_media_file(out_clip_path, require_video=True, require_audio=False, min_duration=max(0.2, duration * 0.5))
         if vcheck.get("ok"):
-            print(f"✓ Scene clip animated [{motion}]: {out_clip_path.name} ({duration}s)")
+            print(f"[OK] Scene clip animated [{motion}]: {out_clip_path.name} ({duration}s)")
             return True
         sys.stderr.write(f"[animate_scenes] Validation failed: {vcheck.get('error')}\n")
         return False
@@ -113,7 +119,7 @@ def stitch_scene_clips(clip_paths: List[Path], out_video_path: Path, transition_
         # Single clip, copy directly
         import shutil
         shutil.copyfile(valid_clips[0], out_video_path)
-        print(f"✓ Single scene copied to: {out_video_path}")
+        print(f"[OK] Single scene copied to: {out_video_path}")
         return True
 
     # Build concat file list
@@ -136,7 +142,7 @@ def stitch_scene_clips(clip_paths: List[Path], out_video_path: Path, transition_
         str(out_video_path)
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if concat_list_path.exists():
         try:
             concat_list_path.unlink()
@@ -144,7 +150,7 @@ def stitch_scene_clips(clip_paths: List[Path], out_video_path: Path, transition_
             pass
 
     if res.returncode == 0 and out_video_path.exists():
-        print(f"✓ All {len(valid_clips)} scenes stitched successfully: {out_video_path}")
+        print(f"[OK] All {len(valid_clips)} scenes stitched successfully: {out_video_path}")
         return True
     else:
         print(f"[Stitching error] {res.stderr}")

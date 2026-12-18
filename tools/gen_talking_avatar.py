@@ -28,7 +28,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.pipeline_utils import load_env_dict, probe_media, redact_secrets, validate_image_file, validate_media_file
+from tools.pipeline_utils import configure_utf8_io, load_env_dict, probe_media, redact_secrets, utf8_subprocess_env, validate_image_file, validate_media_file
+
+configure_utf8_io()
 
 LAST_AVATAR_ERROR = ""
 
@@ -84,7 +86,7 @@ def animate_via_colab_tunnel(image_path, audio_path, out_path, endpoint_url):
                 if not vcheck.get("ok"):
                     LAST_AVATAR_ERROR = vcheck.get("error", "Downloaded talking avatar failed validation")
                     return False
-                print(f"✓ Talking avatar saved to: {out_path}")
+                print(f"[OK] Talking avatar saved to: {out_path}")
                 return True
             LAST_AVATAR_ERROR = "Cloud talking-head endpoint did not return a video_url."
             return False
@@ -146,11 +148,11 @@ def generate_local_animated_portrait(image_path, audio_path, out_path):
         str(out_path)
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode == 0 and out_path.exists():
         vcheck = validate_media_file(out_path, require_video=True, require_audio=True, min_duration=max(0.2, duration * 0.8))
         if vcheck.get("ok"):
-            print(f"✓ Animated talking avatar generated: {out_path}")
+            print(f"[OK] Animated talking avatar generated: {out_path}")
             return True
         LAST_AVATAR_ERROR = vcheck.get("error", "Animated avatar validation failed")
         sys.stderr.write(f"[gen_talking_avatar] {LAST_AVATAR_ERROR}\n")

@@ -1,5 +1,8 @@
 @echo off
 setlocal EnableExtensions
+chcp 65001 >nul
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 cd /d "%~dp0"
 title VideoAI Studio
 
@@ -64,12 +67,16 @@ echo =======================================================================
 echo   Running VideoAI Studio Automated Tests (No Paid Credits Used)...
 echo =======================================================================
 echo.
-echo [1/2] Phase 1 Pipeline Tests...
+echo [1/3] Phase 1 Pipeline Tests...
 "%PY_CMD%" -m unittest tests/test_phase1_pipeline.py -v
 if errorlevel 1 exit /b %ERRORLEVEL%
 echo.
-echo [2/2] Phase 2 Cloud GPU Infrastructure Tests...
+echo [2/3] Phase 2 Cloud GPU Infrastructure Tests...
 "%PY_CMD%" -m unittest tests/test_phase2_cloud.py -v
+if errorlevel 1 exit /b %ERRORLEVEL%
+echo.
+echo [3/3] Windows UTF-8 Encoding Regression Tests...
+"%PY_CMD%" -m unittest tests/test_windows_utf8_encoding.py -v
 exit /b %ERRORLEVEL%
 
 :opt_freefield

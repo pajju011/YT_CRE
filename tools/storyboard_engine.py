@@ -23,12 +23,16 @@ try:
     from tools.character_consistency import CharacterConsistencyEngine, BUILTIN_PERSONAS
     from tools.gen_scene_images import generate_scene_image
     from tools.animate_scenes import animate_scene_still, stitch_scene_clips, MOTION_PRESETS
+    from tools.pipeline_utils import configure_utf8_io
 except ImportError:
     # Adjust import path if running directly
     sys.path.append(str(ROOT))
     from tools.character_consistency import CharacterConsistencyEngine, BUILTIN_PERSONAS
     from tools.gen_scene_images import generate_scene_image
     from tools.animate_scenes import animate_scene_still, stitch_scene_clips, MOTION_PRESETS
+    from tools.pipeline_utils import configure_utf8_io
+
+configure_utf8_io()
 
 DEFAULT_MOTIONS = ["zoom_in", "pan_right", "tilt_up", "zoom_out", "pan_left", "breathing"]
 
@@ -110,7 +114,7 @@ def build_storyboard(
     vo_items = []
     current_time = 0.0
 
-    print(f"🎬 Starting Storyboard Generation: {len(beats)} scenes for persona '{char_engine.persona['name']}'...")
+    print(f"Starting Storyboard Generation: {len(beats)} scenes for persona '{char_engine.persona['name']}'...")
 
     for idx, beat in enumerate(beats, 1):
         scene_id = f"scene_{idx:02d}"
@@ -177,7 +181,7 @@ def build_storyboard(
 
     # 4. Stitch All Scene Clips
     stitched_video = output_dir / "storyboard_raw.mp4"
-    print(f"\n🎬 Stitching {len(clip_paths)} scene clips into {stitched_video.name}...")
+    print(f"\nStitching {len(clip_paths)} scene clips into {stitched_video.name}...")
     stitch_ok = stitch_scene_clips(clip_paths, stitched_video)
     if not stitch_ok or not stitched_video.exists():
         return {
@@ -207,7 +211,7 @@ def build_storyboard(
     with open(beats_file, "w", encoding="utf-8") as f:
         json.dump(beats_data, f, indent=2, ensure_ascii=False)
 
-    print(f"✓ Storyboard compiled successfully!")
+    print(f"[OK] Storyboard compiled successfully!")
     print(f"  Raw Video: {stitched_video}")
     print(f"  Beats File: {beats_file}")
 

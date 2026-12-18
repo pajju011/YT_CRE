@@ -27,12 +27,14 @@ ROOT = Path(__file__).resolve().parent.parent
 try:
     from tools.audio_ducker import mix_voice_and_music
     from tools.auto_sound_designer import design_and_render_sfx
-    from tools.pipeline_utils import probe_media, redact_secrets, validate_media_file
+    from tools.pipeline_utils import configure_utf8_io, probe_media, redact_secrets, utf8_subprocess_env, validate_media_file
 except ImportError:
     sys.path.insert(0, str(ROOT))
     from tools.audio_ducker import mix_voice_and_music
     from tools.auto_sound_designer import design_and_render_sfx
-    from tools.pipeline_utils import probe_media, redact_secrets, validate_media_file
+    from tools.pipeline_utils import configure_utf8_io, probe_media, redact_secrets, utf8_subprocess_env, validate_media_file
+
+configure_utf8_io()
 
 
 class CompositorError(RuntimeError):
@@ -130,7 +132,7 @@ def prepare_master_audio(audio_in, beats_data, work_dir, music_bed="lofi-warm", 
             "ffmpeg", "-y", "-hide_banner",
             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
             "-t", f"{total_dur:.3f}", "-c:a", "pcm_s16le", str(silent_stem)
-        ], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        ], env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res_sil.returncode != 0 or not silent_stem.exists():
             raise CompositorError(
                 "ffmpeg_compositing",
@@ -180,7 +182,7 @@ def prepare_master_audio(audio_in, beats_data, work_dir, music_bed="lofi-warm", 
             "-t", f"{total_dur:.3f}",
             str(voice_sfx_path)
         ]
-        res_sfx = subprocess.run(cmd_mix_sfx, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        res_sfx = subprocess.run(cmd_mix_sfx, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res_sfx.returncode != 0 or not voice_sfx_path.exists():
             raise CompositorError(
                 "ffmpeg_compositing",
@@ -345,7 +347,7 @@ def composite_short(
     cmd.extend(["-t", f"{out_dur:.3f}", str(out_path)])
 
     print(f"Compositing short: {out_path}...")
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0 or not out_path.exists():
         err = redact_secrets(res.stderr or res.stdout or f"FFmpeg exited with code {res.returncode}")
         sys.stderr.write(f"FFmpeg compositing error:\n{err}\n")
@@ -371,7 +373,7 @@ def composite_short(
         sys.stderr.write(f"[video_compositor:narration_truncated] {err}\n")
         return {"ok": False, "stage": "narration_sync", "error": err}
 
-    print(f"✓ Final Short ready: {out_path} ({vout_check['duration']:.2f}s, {vout_check['width']}x{vout_check['height']})")
+    print(f"[OK] Final Short ready: {out_path} ({vout_check['duration']:.2f}s, {vout_check['width']}x{vout_check['height']})")
     return {
         "ok": True,
         "output_path": str(out_path),

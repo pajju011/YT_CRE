@@ -9,9 +9,36 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any, Dict, Iterable, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def configure_utf8_io() -> None:
+    """Configure process env and stdout/stderr streams to UTF-8 where supported."""
+    os.environ["PYTHONUTF8"] = "1"
+    os.environ["PYTHONIOENCODING"] = "utf-8"
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def utf8_subprocess_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Return a subprocess environment with UTF-8 Python stdio explicitly enabled."""
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    if extra:
+        env.update(extra)
+    return env
+
+
+configure_utf8_io()
 
 SECRET_ENV_KEYS = (
     "MAITOKEN_API_KEY",
@@ -180,7 +207,7 @@ def probe_media(path: Path) -> Dict[str, Any]:
         str(p),
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     except FileNotFoundError:
         return {"ok": False, "stage": "missing_dependency", "error": "ffprobe executable not found on PATH."}
     except Exception as e:
@@ -246,7 +273,7 @@ def validate_media_file(
     if check_decode:
         cmd = ["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         except FileNotFoundError:
             return {"ok": False, "stage": "missing_dependency", "error": "ffmpeg executable not found on PATH."}
         except Exception as e:
@@ -263,6 +290,7 @@ def run_subprocess_safe(cmd: list, cwd: Optional[Path] = None, timeout: Optional
     res = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
+        env=utf8_subprocess_env(),
         capture_output=True,
         text=True,
         encoding="utf-8",

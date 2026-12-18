@@ -29,7 +29,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.pipeline_utils import load_env_dict, redact_secrets, validate_media_file
+from tools.pipeline_utils import configure_utf8_io, load_env_dict, redact_secrets, utf8_subprocess_env, validate_media_file
+
+configure_utf8_io()
 
 # Registry tracking in-flight / completed client job fingerprints to prevent blind duplicate resubmission
 _ACTIVE_JOBS_LOCK = threading.Lock()
@@ -670,7 +672,7 @@ def combine_segments_ffmpeg(segment_paths: List[Path], out_path: Path, overlap_s
         str(out_path),
     ])
 
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+    res = subprocess.run(cmd, env=utf8_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if res.returncode != 0 or not out_path.exists():
         return {"ok": False, "stage": "ffmpeg_compositing", "error": f"Failed stitching segments: {redact_secrets(res.stderr or res.stdout)}"}
 
